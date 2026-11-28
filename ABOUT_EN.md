@@ -35,6 +35,10 @@ If a run does not work out, it resets the chapter and tries again.
 - **Ready-made builds** — per event and chapter: the window lists the builds of the running event, with a chapter picker above the list that starts on the chosen chapter — teams of other players from open videos, collected on [HWDaily](https://hwdaily.win/) (by Fragator)
   and [HWMAP](https://hwmap.online/) (by Kircheis). One button runs the chapter with the chosen build. The builds are
   loaded from our server on Netlify or its mirrors on jsDelivr and GitHub, no player data is sent. Thanks to the video authors and to both sites.
+- **Your own builds** — «Save as build» in the setup window saves the current setup as your own ready-made build;
+  in the ready-made builds window yours can be edited right in the setup window, duplicated, shared with a short code
+  and deleted, plus «Add by code» and «Export all». Your own builds are kept only in this browser and never sent
+  anywhere — not to our server and not elsewhere; you share one only with a code you copy and pass on yourself.
 - **Settings of their own for each chapter**, within the event only: what you fill in is kept, a new event starts empty.
 - **Run log** on the right, a Stop button, an optional report before the final shopping.
 - The chapter's main boss cannot be skipped: its result goes after the battle length, as the helper does.

@@ -1,5 +1,29 @@
 [
  {
+  "version": "1.52-beta",
+  "date": "2026-11-28",
+  "ru": [
+   "Свои готовые сборки. Кнопка «Сохранить как сборку» рядом с «Готовыми сборками» в окне настройки сохраняет текущую настройку: глава — отмеченная, усиление — ваше, монеты — минимум из окна; урон можно указать по желанию. Сборки хранятся только в этом браузере, никуда не отправляются и переживают смену события.",
+   "В окне готовых сборок — раздел «Мои сборки». У каждой своей: правка, дубль, «Поделиться», удаление и «Поехали».",
+   "Правка своей сборки — прямо в окне настройки: меняете состав, настройки, главу, усиление и урон и жмёте «Сохранить» — сборка сохраняется, и вы снова в списке сборок. «Отмена» возвращает в список без изменений. Ваши настройки глав правка не трогает.",
+   "Под минимумом монет — запас: сколько монет будет к финалу минус цена пачки и монеты сборки, — видно, реально ли её собрать.",
+   "Новый блок «Дополнительная стратегия»: докупка героев перед атакой нужной точки — сколько и кого, с рангами. Указанных героев прогон берёт первыми и только со скидкой и дальше докупает их до ранга, остальные слоты — по обычной схеме. Работает и для ручной настройки, и для своих сборок.",
+   "«Поделиться» даёт код сборки. Код вставляется кнопкой «Добавить по коду»; «Экспорт всех» — один код со всеми своими сборками. Повтор своей сборки не добавляется: «Такая сборка уже есть».",
+   "В окне готовых сборок сверху — где посмотреть сборки и много полезного по игре: Telegram, YouTube, сайты. Общие сборки с сервера появляются ниже, когда они есть для идущего события.",
+   "Если сервер игры перестаёт отвечать, дополнение дольше ждёт и повторяет запросы, а окно сбоя пишет, что пришло на самом деле, и советует перезагрузить страницу (F5) — например, когда игра закрыла сессию из-за долгой активности."
+  ],
+  "en": [
+   "Your own ready-made builds. «Save as build» next to «Ready-made builds» in the setup window saves the current setup: the chosen chapter, your buff, the window minimum as coins; damage is optional. Builds are kept only in this browser, never sent anywhere and survive an event change.",
+   "The ready-made builds window has a «My builds» section. Each of yours has edit, duplicate, share, delete and «Let's go».",
+   "You edit your build right in the setup window: change the team, settings, chapter, buff and damage and press «Save» — the build is saved and you are back in the builds list. «Cancel» goes back to the list without changes. Editing does not touch your chapter settings.",
+   "Under the coin minimum there is the reserve: coins by the final minus the team price and the build coins, so you see whether the build is realistic.",
+   "New «Additional strategy» block: buying heroes before the attack of a chosen point — how many and whom, with ranks. The script buys the heroes you list first and only at a discount and then tops them up to the rank; the other slots follow the usual scheme. Works both for manual setup and for your own builds.",
+   "«Share» gives a build code. Add a code with «Add by code»; «Export all» makes one code with all your builds. A repeat of your own build is not added: «This build is already there».",
+   "The ready-made builds window starts with where to find builds and lots of useful game info: Telegram, YouTube, websites. Shared builds from the server show up below when there are any for the current event.",
+   "If the game server stops answering, the add-on waits longer and repeats requests, and the failure window shows what actually came back and suggests reloading the page (F5) — for example, when the game closed the session after being active too long."
+  ]
+ },
+ {
   "version": "1.51-beta",
   "date": "2026-11-25",
   "ru": [
