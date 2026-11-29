@@ -3,7 +3,7 @@
 // @name:en         HWHArchdemonExt
 // @name:ru         HWHArchdemonExt
 // @namespace       HWHArchdemonExt
-// @version         1.52-beta
+// @version         1.53-beta
 // @author          NexGen
 // @description     Archdemon add-on for HeroWarsHelper: runs the free Abyss chapter until the setup is collected and stops before the Archdemon
 // @description:en  Archdemon add-on for HeroWarsHelper: runs the free Abyss chapter until the setup is collected and stops before the Archdemon
@@ -49,6 +49,7 @@
 	var NX_SAVE_KEYS = {
 		chapterSettings: "savedChapterSettingsForArchdemonNew",
 		eventChapter: "savedEventChapterForArchdemonNew",
+		presetsFilter: "savedPresetsFilterForArchdemonNew",
 		logPosition: "savedRunLogPositionForArchdemonNew",
 		logCollapsed: "savedRunLogCollapsedForArchdemonNew",
 		riskModes: "savedRiskModesForArchdemonNew"
@@ -190,6 +191,9 @@
 		1e4,
 		3e4
 	];
+	var NX_REFUSAL_PAUSE_SECONDS = 120;
+	var NX_REFUSAL_STEP_SECONDS = 60;
+	var NX_REFUSAL_REPEAT_MS = 3e5;
 	var NX_SERVER_ERROR_PAUSE_SECONDS = 15;
 	var NX_SERVER_ERROR_ATTEMPTS = 3;
 	var NX_FRAGMENT_SELL_PRICE = 8;
@@ -572,6 +576,12 @@
 			NX_FAILED: "The run broke down<br>Add-on version {version}",
 			NX_FAILED_SERVER: "The game server stopped answering — the run is stopped<br>If the game showed a window about being active too long, reload the page (F5) and start again<br>Add-on version {version}",
 			NX_TRACE_HTTP: "Server answered: HTTP {status}{statusText}, {type}, after {sec} s",
+			NX_REFUSAL_TITLE: "Pause",
+			NX_REFUSAL_TEXT: "The game server rejects requests that come too fast ({reason}).<br>The run is paused for {seconds} s",
+			NX_REFUSAL_CONTINUE: "Continue ({left})",
+			NX_REFUSAL_STOP: "Stop",
+			NX_REFUSAL_LINE: "The server rejected {name} ({reason}): pause {seconds} s",
+			NX_REFUSAL_RESUME: "Going on after the pause",
 			NX_TRACE_NETWORK: "No answer: the connection dropped after {sec} s",
 			NX_TRACE_TIMEOUT: "No answer within {sec} s",
 			NX_TRACE_ABORT: "No answer: the request was cancelled after {sec} s",
@@ -961,6 +971,12 @@
 			NX_FAILED: "Прогон сорвался<br>Версия дополнения {version}",
 			NX_FAILED_SERVER: "Сервер игры перестал отвечать — прогон остановлен<br>Если игра показала окно о долгой активности, перезагрузите страницу (F5) и запустите снова<br>Версия дополнения {version}",
 			NX_TRACE_HTTP: "Сервер ответил: HTTP {status}{statusText}, {type}, через {sec} с",
+			NX_REFUSAL_TITLE: "Пауза",
+			NX_REFUSAL_TEXT: "Сервер игры отклоняет слишком быстрые запросы ({reason}).<br>Прогон приостановлен на {seconds} с",
+			NX_REFUSAL_CONTINUE: "Продолжить ({left})",
+			NX_REFUSAL_STOP: "Остановить",
+			NX_REFUSAL_LINE: "Сервер отклонил {name} ({reason}): пауза {seconds} с",
+			NX_REFUSAL_RESUME: "Пауза кончилась, продолжаем",
 			NX_TRACE_NETWORK: "Ответа не было: связь оборвалась через {sec} с",
 			NX_TRACE_TIMEOUT: "Ответа не было за {sec} с",
 			NX_TRACE_ABORT: "Ответа не было: запрос прерван через {sec} с",
@@ -1496,6 +1512,26 @@
 		"subscriptionGetInfo",
 		"workshop_getInfo"
 	]);
+	function serverRefusal(error) {
+		const message = error?.message;
+		const text = typeof message === "string" ? message : String(error ?? "");
+		const match = /\bNotAvailable\b(?: in [^:\n]+)?\s*[:-]?\s*([^\n]*)/.exec(text);
+		return match ? match[1].trim() || "NotAvailable" : null;
+	}
+	var refusalPause = null;
+	function setRefusalPause(pause) {
+		const previous = refusalPause;
+		refusalPause = pause;
+		return () => {
+			refusalPause = previous;
+		};
+	}
+	var RefusalStop = class extends Error {};
+	async function pauseOnRefusal(call, error) {
+		const reason = refusalPause ? serverRefusal(error) : null;
+		if (reason === null || !refusalPause) return null;
+		return await refusalPause(callName(call), reason);
+	}
 	function isServerInternal(error) {
 		const message = error?.message;
 		return /\bE_Internal\b/.test(typeof message === "string" ? message : String(error ?? ""));
@@ -1557,6 +1593,12 @@
 		for (let tries = 0;; tries++) try {
 			return await Caller.send(call);
 		} catch (e) {
+			const choice = await pauseOnRefusal(call, e);
+			if (choice === "continue") {
+				tries = -1;
+				continue;
+			}
+			if (choice === "stop") throw new RefusalStop(withCallName(e, call).message);
 			const failure = serverFailure(e);
 			const pauses = failure === "empty" ? NX_SERVER_EMPTY_PAUSES_MS : Array.from({ length: NX_SERVER_ERROR_CALL_RETRIES }, () => NX_SERVER_ERROR_CALL_PAUSE_MS);
 			if (failure && REPEATABLE.has(name) && tries < pauses.length) {
@@ -3508,7 +3550,7 @@
 		};
 	}
 	async function sendBattleEnd(attempt, missionId, outcome, recorded) {
-		const call = new Caller([{
+		const calls = [{
 			name: "invasion_bossEnd",
 			args: {
 				id: missionId,
@@ -3518,17 +3560,28 @@
 		}, {
 			name: "invasion_getInfo",
 			args: {}
-		}]);
+		}];
+		let call = new Caller(calls);
 		let emptyAnswer = null;
-		setIsCancalBattle(false);
-		try {
-			await call.send();
-		} catch (e) {
-			const failure = withCallName(e, ["invasion_bossEnd", "invasion_getInfo"]);
-			if (!isEmptyResponse(e)) throw failure;
-			emptyAnswer = failure;
-		} finally {
-			setIsCancalBattle(true);
+		for (;;) {
+			setIsCancalBattle(false);
+			try {
+				await call.send();
+				break;
+			} catch (e) {
+				const failure = withCallName(e, ["invasion_bossEnd", "invasion_getInfo"]);
+				const choice = await pauseOnRefusal(["invasion_bossEnd", "invasion_getInfo"], e);
+				if (choice === "continue") {
+					call = new Caller(calls);
+					continue;
+				}
+				if (choice === "stop") throw new RefusalStop(failure.message);
+				if (!isEmptyResponse(e)) throw failure;
+				emptyAnswer = failure;
+				break;
+			} finally {
+				setIsCancalBattle(true);
+			}
 		}
 		if (emptyAnswer) return await recoverBattleEnd(attempt, missionId, recorded, emptyAnswer);
 		const end = call.result("invasion_bossEnd");
@@ -3705,6 +3758,9 @@
 		sacrificeWins = {};
 		sacrificeAt = 0;
 		noPace = false;
+		refusalSeconds = 0;
+		refusalResumedAt = 0;
+		now = () => Date.now();
 		reporter;
 		holds = new Set();
 		subscription = null;
@@ -3724,6 +3780,33 @@
 				return false;
 			});
 			return this.subscription;
+		}
+		async serverPause(name, reason) {
+			if (this.stopped) return "stop";
+			const now = this.now();
+			const seconds = this.refusalResumedAt > 0 && now - this.refusalResumedAt <= NX_REFUSAL_REPEAT_MS ? this.refusalSeconds + NX_REFUSAL_STEP_SECONDS : NX_REFUSAL_PAUSE_SECONDS;
+			this.refusalSeconds = seconds;
+			console.warn(`Сервер отклонил ${name}: ${reason}. Пауза ${seconds} с`);
+			this.reporter.line(I18N("NX_REFUSAL_LINE", {
+				name,
+				reason,
+				seconds
+			}), null, true);
+			this.waitingForPlayer = true;
+			let choice;
+			try {
+				choice = this.reporter.serverPause ? await this.reporter.serverPause(seconds, reason) : (await sleep(seconds * 1e3), "continue");
+			} finally {
+				this.waitingForPlayer = false;
+			}
+			if (this.stopped || this.replaced) return "stop";
+			if (choice === "stop") {
+				this.stop();
+				return "stop";
+			}
+			this.refusalResumedAt = this.now();
+			this.reporter.line(I18N("NX_REFUSAL_RESUME"), null, true);
+			return "continue";
 		}
 		stop() {
 			this.stopped = true;
@@ -5559,9 +5642,11 @@
 		reporter.open(() => session.stop());
 		reporter.plan?.(progressPlan(setup));
 		reporter.target?.(coinTarget(setup));
+		const releasePause = setRefusalPause((name, reason) => session.serverPause(name, reason));
 		try {
 			return await runLoopAttempts(session, setup);
 		} finally {
+			releasePause();
 			reporter.close();
 		}
 	}
@@ -5590,6 +5675,7 @@
 				if (await session.notice(I18N("NX_HALTED_SYNC"))) syncGame();
 				return;
 			}
+			if (outcome.kind === "fatal" && session.stopped) break;
 			const failure = outcome.kind === "fatal" ? serverFailure(outcome.error) : null;
 			const serverError = failure !== null && serverErrors < NX_SERVER_ERROR_ATTEMPTS;
 			serverErrors = serverError ? serverErrors + 1 : 0;
@@ -5850,851 +5936,6 @@
 			console.error(e);
 			return null;
 		}
-	}
-	var iconUrls = new Map();
-	function toBlobUrl(data) {
-		return URL.createObjectURL(new Blob([data], { type: "image/png" }));
-	}
-	function pngBytes(canvas) {
-		const url = canvas.toDataURL("image/png");
-		const bin = atob(url.slice(url.indexOf(",") + 1));
-		const bytes = new Uint8Array(bin.length);
-		for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-		return bytes;
-	}
-	async function loadUnitIcons(ids) {
-		const missing = [...new Set(ids.map(Number))].filter((id) => !iconUrls.has(id));
-		if (missing.length) {
-			const records = await readCacheRecords(missing.map((id) => `hero_icons/${id}.png`));
-			for (let i = 0; i < missing.length; i++) {
-				const data = records[i]?.data;
-				iconUrls.set(missing[i], data ? toBlobUrl(data) : await downloadUrlFor(`hero_icons/${missing[i]}.png`));
-			}
-		}
-		return Object.fromEntries(ids.map((id) => [Number(id), iconUrls.get(Number(id)) ?? ""]));
-	}
-	async function loadFavorSkillIcons(petIds) {
-		const out = {};
-		for (const raw of petIds) {
-			const id = Number(raw);
-			const key = `skill:${id}`;
-			if (!iconUrls.has(key)) {
-				const skillId = heroById(id)?.skill?.[4];
-				const texture = skillId ? skillById(skillId)?.icon_assetTexture : "";
-				let url = "";
-				if (texture) {
-					const path = `skill_icons/${texture}.png`;
-					const [record] = await readCacheRecords([path]);
-					url = record?.data ? toBlobUrl(record.data) : await downloadUrlFor(path);
-				}
-				iconUrls.set(key, url);
-			}
-			out[id] = iconUrls.get(key);
-		}
-		return out;
-	}
-	var heroAtlas = null;
-	var ATLAS_XML = "hero_icons_only/hero_icons_only.xml";
-	var ATLAS_IMAGE = "hero_icons_only/hero_icons_only.avif";
-	async function gameFileBytes(path, cached) {
-		if (cached?.data) return cached.data;
-		try {
-			const url = await downloadUrlFor(path);
-			if (!url) return null;
-			const answer = await fetch(url);
-			return answer.ok ? await answer.arrayBuffer() : null;
-		} catch (e) {
-			console.error(e);
-			return null;
-		}
-	}
-	async function loadHeroAtlas() {
-		const [xmlRecord, imageRecord] = await readCacheRecords([ATLAS_XML, ATLAS_IMAGE]);
-		const [xml, image] = await Promise.all([gameFileBytes(ATLAS_XML, xmlRecord), gameFileBytes(ATLAS_IMAGE, imageRecord)]);
-		if (!xml || !image) return null;
-		const text = new TextDecoder().decode(new Uint8Array(xml));
-		const frames = new Map();
-		for (const m of text.matchAll(/<SubTexture name="([^"]+)" x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/g)) frames.set(m[1], {
-			x: Number(m[2]),
-			y: Number(m[3]),
-			w: Number(m[4]),
-			h: Number(m[5])
-		});
-		return {
-			bitmap: await createImageBitmap(new Blob([image], { type: "image/avif" })),
-			frames
-		};
-	}
-	async function loadHeroIcons(ids, size = 112) {
-		heroAtlas ??= loadHeroAtlas().catch((e) => {
-			console.error(e);
-			return null;
-		});
-		const atlas = await heroAtlas;
-		if (!atlas) heroAtlas = null;
-		const out = {};
-		for (const raw of ids) {
-			const id = Number(raw);
-			const key = `hero:${id}:${size}`;
-			if (!iconUrls.has(key)) {
-				const name = heroById(id)?.iconAssetTexture ?? String(id).padStart(4, "0");
-				const frame = atlas?.frames.get(String(name));
-				let url = "";
-				if (frame) {
-					const canvas = document.createElement("canvas");
-					canvas.width = size;
-					canvas.height = size;
-					canvas.getContext("2d").drawImage(atlas.bitmap, frame.x, frame.y, frame.w, frame.h, 0, 0, size, size);
-					url = toBlobUrl(pngBytes(canvas));
-				}
-				if (url) iconUrls.set(key, url);
-			}
-			out[id] = iconUrls.get(key) ?? "";
-		}
-		return out;
-	}
-	var ICON$1 = 40;
-	var PROGRESS_PER_ROW = 5;
-	var TILE = 44;
-	var GAP = 4;
-	var PROGRESS_WIDTH = 236;
-	var PIN_SVG = "<svg width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" style=\"position: absolute; right: -1px; top: -5px;\"><path d=\"M10.5 1.5l4 4-1.6.6-2.7 2.7.5 3.3-1.4 1.4-2.8-2.8-3.6 3.6-.9-.9 3.6-3.6-2.8-2.8 1.4-1.4 3.3.5 2.7-2.7z\" fill=\"#e5533d\" stroke=\"#3a1a0e\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/></svg>";
-	function groupTitle(kind) {
-		switch (kind) {
-			case "team": return I18N("NX_PROGRESS_TEAM");
-			case "carry": return I18N("NX_PROGRESS_CARRY");
-			case "sacrifice": return I18N("NX_PROGRESS_SACRIFICE");
-			case "pets": return I18N("NX_PROGRESS_PETS");
-		}
-	}
-	function tileHtml(id, icon, label, color, dim, pin) {
-		const filter = dim ? "filter: grayscale(0.8) brightness(0.6);" : "";
-		const picture = icon ? `<img src="${escapeAttr(icon)}" alt="" style="display: block; width: ${ICON$1}px; height: ${ICON$1}px; border-radius: 6px; ${filter}">` : `<div style="width: ${ICON$1}px; height: ${ICON$1}px; border-radius: 6px; background: #3a2414; ${filter}"></div>`;
-		return `<div data-unit="${id}" title="${escapeAttr(unitName(id))}" style="width: ${TILE}px; text-align: center;"><div style="position: relative; width: ${ICON$1}px; height: ${ICON$1}px; margin: 0 auto; border: 1px solid #ce976799; border-radius: 7px;">${picture}${pin ? PIN_SVG : ""}</div><div style="font-size: 11px; line-height: 14px; color: ${color};">${label}</div></div>`;
-	}
-	function progressTileHtml(id, need, state, icon) {
-		const owned = Number(state.owned[id] ?? 0);
-		const pinned = Number(state.pinned[id] ?? 0);
-		const isPinned = pinned > 0;
-		const have = isPinned ? owned + pinned : owned;
-		const color = isPinned ? "#c9b18a" : have >= need ? "LimeGreen" : "#fbe0ac";
-		return tileHtml(id, icon, `${have}/${need}`, color, isPinned || owned <= 0, isPinned);
-	}
-	function extraTileHtml(id, count, icon) {
-		return tileHtml(id, icon, `×${count}`, "#fbe0ac", false, false);
-	}
-	function smallIconHtml(id, icon) {
-		const box = "display: inline-block; width: 22px; height: 22px; border-radius: 4px; vertical-align: middle;";
-		if (id <= 0) return `<span style="${box} background: #3a2414; text-align: center; line-height: 22px;">?</span>`;
-		if (!icon) return `<span data-icon="${id}" style="${box} background: #3a2414;"></span>`;
-		return `<img data-icon="${id}" src="${escapeAttr(icon)}" alt="" title="${escapeAttr(unitName(id))}" style="${box}">`;
-	}
-	function unitEventHtml(event, icons) {
-		return `${Object.entries(event.units).map(([raw, count]) => {
-			const id = Number(raw);
-			const many = Number(count) > 1 ? `<span style="font-size: 11px; vertical-align: middle;">×${Number(count)}</span>` : "";
-			return smallIconHtml(id, icons[id] ?? "") + many;
-		}).join(" ")} ${eventText(event)}`;
-	}
-	function unpinReasonText(reason) {
-		switch (reason) {
-			case "cheaper": return I18N("NX_UNPIN_CHEAPER");
-			case "notNeeded": return I18N("NX_UNPIN_NOT_NEEDED");
-			case "refresh": return I18N("NX_UNPIN_REFRESH");
-			default: return "";
-		}
-	}
-	function eventText(event) {
-		const coins = event.coins;
-		switch (event.kind) {
-			case "pin": return I18N("NX_EVENT_PIN", { coins });
-			case "unpin": {
-				const reason = unpinReasonText(event.reason);
-				return I18N("NX_EVENT_UNPIN", { coins }) + (reason ? ` — ${reason}` : "");
-			}
-			case "buy": return I18N("NX_EVENT_BUY", { coins });
-			case "sell": return I18N("NX_EVENT_SELL", { coins });
-		}
-	}
-	function carryOwned(state) {
-		const out = { ...state.owned };
-		for (const [id, count] of Object.entries(state.teamOwned ?? {})) out[id] = Math.max(Number(out[id] ?? 0), Number(count));
-		return out;
-	}
-	function groupHtml(title, tiles) {
-		return `<div style="margin-bottom: 6px;"><div style="font-size: 11px; color: #e8c9a0; margin-bottom: 3px;">${title}</div><div style="display: grid; grid-template-columns: repeat(${PROGRESS_PER_ROW}, ${TILE}px); gap: ${GAP}px;">${tiles}</div></div>`;
-	}
-	function progressColumnHtml(groups, state, icons) {
-		const plan = groups.map((group) => {
-			const own = group.units.map((unit) => unit.id);
-			const fighters = group.fighters ? (state.team?.length ? state.team : startTeam(own, state.owned, group.fighters)).filter((id) => !own.includes(id)).map((id) => ({
-				id,
-				need: 1
-			})) : [];
-			const units = [...group.units, ...fighters];
-			if (!units.length) return "";
-			return groupHtml(groupTitle(group.kind), units.map((unit) => progressTileHtml(unit.id, unit.need, group.kind === "carry" ? {
-				owned: carryOwned(state),
-				pinned: {}
-			} : state, icons[unit.id] ?? "")).join(""));
-		}).join("");
-		const extra = extraPets(groups, state.owned);
-		if (extra.length === 0) return plan;
-		return plan + groupHtml(I18N("NX_PROGRESS_EXTRA"), extra.map((unit) => extraTileHtml(unit.id, unit.count, icons[unit.id] ?? "")).join(""));
-	}
-	var NX_RUN_LOG_ID = "nxRunLog";
-	var WIDTH = 420;
-	var CHROME = 24;
-	var BODY_GAP = 18;
-	var WIDTH_WITH_PROGRESS = CHROME + PROGRESS_WIDTH + BODY_GAP + 320;
-	var BRIEF_HEIGHT = 24;
-	var EDGE = 4;
-	var BOTTOM_SLACK = 2;
-	function clampToViewport(position, width, height, viewWidth, viewHeight) {
-		const fit = (value, size, view) => {
-			const max = Math.max(EDGE, (Number.isFinite(view) ? view : 0) - (Number.isFinite(size) ? size : 0) - EDGE);
-			return Math.round(Math.min(max, Math.max(EDGE, Number.isFinite(value) ? value : EDGE)));
-		};
-		return {
-			left: fit(position.left, width, viewWidth),
-			top: fit(position.top, height, viewHeight)
-		};
-	}
-	function oneLine(html) {
-		return html.replace(/\s*<br\s*\/?>\s*/gi, " · ");
-	}
-	function savedPosition() {
-		const saved = typeof getSaveVal === "function" ? getSaveVal(NX_SAVE_KEYS.logPosition, null) : null;
-		if (!saved || !Number.isFinite(saved.left) || !Number.isFinite(saved.top)) return null;
-		return {
-			left: Number(saved.left),
-			top: Number(saved.top)
-		};
-	}
-	var PANEL_STYLE = [
-		"position: fixed",
-		"right: 110px",
-		"top: 60px",
-		`width: ${WIDTH}px`,
-		"max-height: calc(100vh * 2 / 3)",
-		"display: flex",
-		"flex-direction: column",
-		"box-sizing: border-box",
-		"padding: 8px 10px",
-		"background: #190e08e6",
-		"border: 2px solid #ce9767",
-		"border-radius: 8px",
-		"color: #fbe0ac",
-		"font: 600 13px sans-serif",
-		"letter-spacing: 0.5px",
-		"z-index: 9999"
-	].join("; ");
-	var BUTTON_STYLE = [
-		"background: #3a2414",
-		"color: #fbe0ac",
-		"border: 1px solid #ce9767",
-		"border-radius: 5px",
-		"padding: 2px 12px",
-		"font: inherit",
-		"cursor: pointer"
-	].join("; ");
-	var RunLog = class {
-		box = null;
-		live = null;
-		titleHtml = "";
-		coinTarget = null;
-		briefHtml = "";
-		lastHtml = "";
-		collapsed = false;
-		position = null;
-		detach = [];
-		groups = [];
-		state = {
-			owned: {},
-			pinned: {}
-		};
-		icons = {};
-		drawn = "";
-		open(onStop) {
-			document.getElementById(NX_RUN_LOG_ID)?.remove();
-			const root = document.createElement("div");
-			root.id = NX_RUN_LOG_ID;
-			root.setAttribute("style", PANEL_STYLE);
-			root.innerHTML = `<div data-part="head" style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px; cursor: move; user-select: none; touch-action: none;"><div data-part="title" style="flex: 1; min-width: 0; font-size: 15px; color: #ffcf84; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div><button data-part="collapse" type="button" style="${BUTTON_STYLE}; padding: 2px 8px;"></button><button data-part="stop" type="button" style="${BUTTON_STYLE}"></button></div><div data-part="brief" style="display: none; height: ${BRIEF_HEIGHT}px; line-height: ${BRIEF_HEIGHT}px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div><div data-part="last" style="display: none; font-size: 12px; color: #e0a0a0; margin-bottom: 6px;"></div><div data-part="body" style="flex: 1; min-height: 0; display: flex; gap: ${BODY_GAP}px; margin-top: 8px;"><div data-part="progress" style="display: none; flex: none; width: ${PROGRESS_WIDTH}px; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #c49359 #190e08;"></div><div style="flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;"><div data-part="list" style="flex: 1; overflow-y: auto; min-height: 40px; scrollbar-width: thin; scrollbar-color: #c49359 #190e08;"></div><div data-part="footer" style="display: none; margin-top: 6px; padding-top: 6px; border-top: 1px solid #ce976766;"></div></div></div>`;
-			document.body.append(root);
-			const part = (name) => root.querySelector(`[data-part="${name}"]`);
-			const box = {
-				root,
-				head: part("head"),
-				title: part("title"),
-				collapse: part("collapse"),
-				stop: part("stop"),
-				brief: part("brief"),
-				last: part("last"),
-				body: part("body"),
-				progress: part("progress"),
-				list: part("list"),
-				footer: part("footer")
-			};
-			this.box = box;
-			this.live = null;
-			this.titleHtml = "";
-			this.briefHtml = "";
-			box.stop.textContent = I18N("NX_LOG_STOP");
-			box.stop.addEventListener("click", () => {
-				this.stopping();
-				onStop();
-			});
-			box.collapse.addEventListener("click", () => this.setCollapsed(!this.collapsed, true));
-			this.setCollapsed(typeof getSaveVal === "function" && getSaveVal(NX_SAVE_KEYS.logCollapsed, false) === true, false);
-			this.enableDrag(box);
-			const saved = savedPosition();
-			if (saved) this.place(saved);
-			this.keepOnScreen(box);
-		}
-		stopping() {
-			if (!this.box) return;
-			this.box.stop.textContent = I18N("NX_LOG_STOPPING");
-			this.box.stop.disabled = true;
-		}
-		isOpen() {
-			return this.box !== null;
-		}
-		startAttempt(attempt, lastFailure) {
-			const box = this.box;
-			if (!box) return;
-			this.titleHtml = I18N("NX_ATTEMPT", { attempt });
-			box.title.innerHTML = this.titleHtml + this.targetHtml();
-			box.list.innerHTML = "";
-			box.footer.innerHTML = "";
-			box.footer.style.display = "none";
-			this.live = null;
-			this.lastHtml = "";
-			this.setBrief("");
-			this.units({
-				owned: {},
-				pinned: {}
-			});
-			if (lastFailure) {
-				box.last.innerHTML = I18N("NX_LOG_LAST_FAIL", lastFailure);
-				box.last.style.display = this.collapsed ? "none" : "";
-			} else {
-				box.last.innerHTML = "";
-				box.last.style.display = "none";
-			}
-		}
-		plan(groups) {
-			const box = this.box;
-			if (!box) return;
-			this.groups = groups;
-			const shown = groups.length > 0;
-			box.progress.style.display = shown ? "" : "none";
-			box.root.style.width = `${shown ? WIDTH_WITH_PROGRESS : WIDTH}px`;
-			this.drawn = "";
-			this.drawProgress();
-			if (this.position) this.place(this.position);
-			if (!shown) return;
-			this.loadIcons(groups.flatMap((group) => group.units.map((unit) => unit.id))).catch((e) => console.error(e));
-		}
-		async loadIcons(ids) {
-			const missing = [...new Set(ids)].filter((id) => id > 0 && !(id in this.icons));
-			if (!missing.length) return;
-			const heroes = missing.filter((id) => id < NX_PET_ID_THRESHOLD);
-			const pets = missing.filter((id) => id > NX_PET_ID_THRESHOLD);
-			const [heroIcons, petIcons] = await Promise.all([loadHeroIcons(heroes, 80), loadUnitIcons(pets)]);
-			this.icons = {
-				...this.icons,
-				...heroIcons,
-				...petIcons
-			};
-			this.drawn = "";
-			this.drawProgress();
-		}
-		unitEvent(event) {
-			const box = this.box;
-			if (!box) return;
-			const html = unitEventHtml(event, this.icons);
-			const element = this.addLine(box, html);
-			this.lastHtml = html;
-			this.setBrief(html);
-			const ids = Object.keys(event.units).map(Number);
-			if (ids.every((id) => id <= 0 || id in this.icons)) return;
-			this.loadIcons(ids).then(() => {
-				const fresh = unitEventHtml(event, this.icons);
-				element.innerHTML = fresh;
-				if (this.briefHtml === html) this.setBrief(fresh);
-			}).catch((e) => console.error(e));
-		}
-		units(state) {
-			this.state = {
-				owned: { ...state.owned },
-				pinned: { ...state.pinned },
-				...state.team ? { team: [...state.team] } : {},
-				...state.teamOwned ? { teamOwned: { ...state.teamOwned } } : {}
-			};
-			this.drawProgress();
-			if (this.groups.length === 0) return;
-			const missing = [...extraPets(this.groups, this.state.owned), ...extraHeroes(this.groups, this.state.owned)].map((unit) => unit.id).filter((id) => !(id in this.icons));
-			if (missing.length) this.loadIcons(missing).catch((e) => console.error(e));
-		}
-		drawProgress() {
-			const box = this.box;
-			if (!box || this.groups.length === 0) return;
-			const html = progressColumnHtml(this.groups, this.state, this.icons);
-			if (html === this.drawn) return;
-			this.drawn = html;
-			box.progress.innerHTML = html;
-		}
-		status(point, coins, peak = null) {
-			const box = this.box;
-			if (!box || !this.titleHtml) return;
-			if (!point) {
-				box.title.innerHTML = this.titleHtml + this.targetHtml();
-				return;
-			}
-			const money = peak == null ? I18N("NX_LOG_COINS", { coins }) : I18N("NX_LOG_COINS_PEAK", {
-				coins,
-				peak
-			});
-			const parts = [I18N("NX_LOG_POINT", { point }), money];
-			box.title.innerHTML = `${this.titleHtml}<span style="font-size: 12px; color: #e8c9a0;"> · ${parts.join(" · ")}</span>${this.targetHtml()}`;
-		}
-		target(target) {
-			this.coinTarget = target;
-		}
-		targetHtml() {
-			const target = this.coinTarget;
-			if (!target) return "";
-			const text = target.to == null ? I18N("NX_LOG_TARGET_MIN", { from: target.from }) : I18N("NX_LOG_TARGET", {
-				from: target.from,
-				to: target.to
-			});
-			return `<span title="${escapeAttr(I18N("NX_LOG_TARGET_HINT", { percent: target.percent }))}" style="font-size: 12px; color: #e8c9a0;"> ${text}</span>`;
-		}
-		addLine(box, html) {
-			const line = document.createElement("div");
-			line.style.margin = "2px 0";
-			line.innerHTML = html;
-			box.list.append(line);
-			box.list.scrollTop = box.list.scrollHeight;
-			return line;
-		}
-		line(html, liveKey = null, important = false) {
-			const box = this.box;
-			if (!box) return;
-			this.lastHtml = oneLine(html);
-			if (important) this.setBrief(html);
-			else if (!this.briefHtml) box.brief.innerHTML = this.lastHtml;
-			if (liveKey) {
-				const live = this.live;
-				if (live && live.key === liveKey && live.element.isConnected) {
-					this.keepBottom(box, () => {
-						live.element.innerHTML = html;
-					});
-					return;
-				}
-				this.live = {
-					key: liveKey,
-					element: this.addLine(box, html)
-				};
-				return;
-			}
-			this.live = null;
-			this.addLine(box, html);
-		}
-		keepBottom(box, change) {
-			const list = box.list;
-			const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight <= BOTTOM_SLACK;
-			change();
-			if (atBottom) list.scrollTop = list.scrollHeight;
-		}
-		fail(html) {
-			const box = this.box;
-			if (!box) return;
-			this.live = null;
-			box.footer.innerHTML = `<div style="color: #ff6b6b;">${html}</div><div data-part="timer" style="margin-top: 4px;"></div>`;
-			box.footer.style.display = "";
-			this.setBrief(`<span style="color: #ff6b6b;">${html}</span>`);
-		}
-		async countdown(seconds, stopped) {
-			const finish = Date.now() + seconds * 1e3;
-			const timer = this.box?.footer.querySelector("[data-part=\"timer\"]") ?? null;
-			const reason = this.briefHtml;
-			while (Date.now() < finish) {
-				if (stopped()) return false;
-				const text = I18N("NX_COOLDOWN", { seconds: ((finish - Date.now()) / 1e3).toFixed(1) });
-				if (timer) timer.textContent = text;
-				if (this.collapsed && this.box) this.box.brief.innerHTML = reason ? `${reason} · ${text}` : text;
-				await sleep(100);
-			}
-			if (timer) timer.textContent = "";
-			if (this.box) this.box.brief.innerHTML = this.briefHtml || this.lastHtml;
-			return !stopped();
-		}
-		close() {
-			for (const undo of this.detach.splice(0)) undo();
-			this.box?.root.remove();
-			this.box = null;
-			this.live = null;
-		}
-		setBrief(html) {
-			this.briefHtml = oneLine(html);
-			if (this.box) this.box.brief.innerHTML = this.briefHtml || this.lastHtml;
-		}
-		setCollapsed(collapsed, save) {
-			const box = this.box;
-			if (!box) return;
-			this.collapsed = collapsed;
-			const shown = (element, visible) => {
-				element.style.display = visible ? "" : "none";
-			};
-			shown(box.brief, collapsed);
-			box.body.style.display = collapsed ? "none" : "flex";
-			shown(box.last, !collapsed && Boolean(box.last.innerHTML));
-			if (!collapsed) box.list.scrollTop = box.list.scrollHeight;
-			box.collapse.textContent = collapsed ? "+" : "−";
-			box.collapse.title = I18N(collapsed ? "NX_LOG_EXPAND" : "NX_LOG_COLLAPSE");
-			if (save && typeof setSaveVal === "function") setSaveVal(NX_SAVE_KEYS.logCollapsed, collapsed);
-			if (this.position) this.place(this.position);
-		}
-		place(position) {
-			const box = this.box;
-			if (!box || typeof window === "undefined") return;
-			const next = clampToViewport(position, box.root.offsetWidth, box.root.offsetHeight, window.innerWidth, window.innerHeight);
-			box.root.style.right = "auto";
-			box.root.style.left = `${next.left}px`;
-			box.root.style.top = `${next.top}px`;
-			this.position = next;
-		}
-		enableDrag(box) {
-			box.head.addEventListener("pointerdown", (event) => {
-				if (event.button !== 0 || event.target?.closest?.("button")) return;
-				const rect = box.root.getBoundingClientRect();
-				const dx = event.clientX - rect.left;
-				const dy = event.clientY - rect.top;
-				try {
-					box.head.setPointerCapture?.(event.pointerId);
-				} catch {}
-				event.preventDefault();
-				const move = (e) => this.place({
-					left: e.clientX - dx,
-					top: e.clientY - dy
-				});
-				const end = () => {
-					box.head.removeEventListener("pointermove", move);
-					box.head.removeEventListener("pointerup", end);
-					box.head.removeEventListener("pointercancel", end);
-					if (this.position && typeof setSaveVal === "function") setSaveVal(NX_SAVE_KEYS.logPosition, this.position);
-				};
-				box.head.addEventListener("pointermove", move);
-				box.head.addEventListener("pointerup", end);
-				box.head.addEventListener("pointercancel", end);
-			});
-		}
-		keepOnScreen(box) {
-			if (typeof window === "undefined") return;
-			const refit = () => {
-				if (!box.root.isConnected) {
-					for (const undo of this.detach.splice(0)) undo();
-					return;
-				}
-				if (this.position && this.box === box) this.place(this.position);
-			};
-			window.addEventListener("resize", refit);
-			this.detach.push(() => window.removeEventListener("resize", refit));
-			if (typeof ResizeObserver === "function") {
-				const observer = new ResizeObserver(refit);
-				observer.observe(box.root);
-				this.detach.push(() => observer.disconnect());
-			}
-		}
-	};
-	function afterBossReportHtml(report) {
-		const small = (lines) => lines.map((e) => `<div style="font-size: 13px;">${e}</div>`).join("");
-		const green = (value) => `<span style="color: LimeGreen;">${value}</span>`;
-		return `<div style="text-align: left;"><div style="font-size: 20px;">${I18N("NX_REPORT_COINS", { coins: green(report.coins) })}</div><div style="margin-top: 10px;">${I18N("NX_REPORT_BOOKS")}</div>` + small(report.bookLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_PINNED", { count: green(report.pinnedLines.length) })}</div>` + small(report.pinnedLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_TEAM")}</div>` + small(report.heroLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_PETS")}</div>` + small(report.petLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_CARRY")}</div>` + small(report.carryLines) + "</div>";
-	}
-	var RunWindows = class {
-		log = new RunLog();
-		onStop = () => {};
-		open(onStop) {
-			this.onStop = onStop;
-			this.log.open(onStop);
-		}
-		attemptStart(attempt, lastFailure) {
-			this.log.startAttempt(attempt, lastFailure);
-		}
-		line(text, liveKey, important = false) {
-			if (this.log.isOpen()) {
-				this.log.line(text, liveKey, important);
-				return;
-			}
-			setProgress(text, false, this.onStop);
-		}
-		status(status) {
-			this.log.status(status.point, status.coins, status.peak ?? null);
-		}
-		plan(groups) {
-			this.log.plan(groups);
-		}
-		target(target) {
-			this.log.target(target);
-		}
-		units(state) {
-			this.log.units(state);
-		}
-		unitEvent(event) {
-			this.log.unitEvent(event);
-		}
-		fail(text) {
-			this.log.fail(text);
-		}
-		countdown(seconds, stopped) {
-			return this.log.countdown(seconds, stopped);
-		}
-		async notice(text, error) {
-			setProgress("", true);
-			await popup.confirm(failureHtml(text, error));
-		}
-		async askAfterBoss(report) {
-			setProgress("", true);
-			return await popup.confirm(I18N("NX_AFTER_BOSS_REPORT", {
-				attempt: report.attempt,
-				body: afterBossReportHtml(report)
-			}), [{
-				msg: I18N("NX_CONTINUE"),
-				result: "continue",
-				color: "green"
-			}, {
-				msg: I18N("NX_HALT"),
-				result: "halt",
-				isCancel: true,
-				color: "red"
-			}]) === "continue" ? "continue" : "halt";
-		}
-		close() {
-			this.log.close();
-		}
-		replacing() {
-			this.log.stopping();
-			this.log.line(I18N("NX_REPLACING"), null);
-		}
-	};
-	var CARD = 96;
-	var OCTAGON = "polygon(22% 0, 78% 0, 100% 22%, 100% 78%, 78% 100%, 22% 100%, 0 78%, 0 22%)";
-	var EMPTY_SLOT_FALLBACK = "linear-gradient(180deg, #4a3a5c 0%, #2a2038 100%)";
-	var PET_HEAD_FILE = "js/pet_icons/pet_icons";
-	var petHeadSymbol = (petId) => `pet_50_${petId}`;
-	var PICKED_DIM = .55;
-	var STAR_ANIM = ["epic_star_icon_mid_animated", {
-		frames: 100,
-		every: 2,
-		scale: .9,
-		renderScale: 1.5
-	}];
-	var STAR_PERIOD = 6e3;
-	function gameCards(win) {
-		const { piece, pic, label, animClass } = win;
-		const plate = (symbol, value, fallbackBg, x, y) => piece(symbol, x, y, {
-			size: [40, 28],
-			fallback: `background: ${fallbackBg}; border-radius: 5px; border: 1px solid #000;`,
-			cls: "nxNoHit"
-		}) + label(value, x + 1, y - 2, 40, 28, 20, "#fff", "", {
-			place: "anchor",
-			drop: true
-		});
-		const check = (x, y) => piece("iconV", x, y, {
-			size: [44, 40],
-			fallback: "color: #5fe02a; font: 700 34px/40px sans-serif; text-align: center;",
-			inner: "✔",
-			cls: "nxNoHit"
-		});
-		const star = (key, count = 6) => {
-			if (count >= 1 && count < 6) return starRow(count);
-			const a = animClass(STAR_ANIM[0], STAR_ANIM[1]);
-			if (!a) return piece("epic_star_icon_small", 29, 78, { cls: "nxNoHit" });
-			return `<div class="nxP nxNoHit ${a.cls}" data-star="${key}" data-count="${a.count}" data-duration="${a.duration}" style="left: ${CARD / 2 - a.width / 2}px; top: ${102 - a.height}px; width: ${a.width}px; height: ${a.height}px; background-repeat: no-repeat;"></div>`;
-		};
-		const starRow = (count) => {
-			const a = win.art("starIcon");
-			const overlap = count === 5 ? 5 : 3;
-			if (!a) return `<div class="nxP nxNoHit" style="left: 0; top: 82px; width: ${CARD}px; text-align: center; color: #ffd84a; font: 700 14px/18px sans-serif; text-shadow: 0 0 2px #000;">${"★".repeat(count)}</div>`;
-			const width = count * a.width - (count - 1) * overlap;
-			const left = CARD / 2 - width / 2;
-			return Array.from({ length: count }, (_, i) => piece("starIcon", left + i * (a.width - overlap) - a.x, 102 - a.height - a.y, { cls: "nxNoHit" })).join("");
-		};
-		const starTimes = new Map();
-		let starAnimations = [];
-		const stopStars = () => {
-			for (const animation of starAnimations) animation.cancel();
-			starAnimations = [];
-		};
-		const startStars = (container) => {
-			starAnimations = starAnimations.filter((animation) => {
-				if (animation.effect?.target?.isConnected) return true;
-				animation.cancel();
-				return false;
-			});
-			const now = performance.now();
-			for (const el of container.querySelectorAll("[data-star]")) {
-				const key = el.dataset.star ?? "";
-				let time = starTimes.get(key);
-				if (!time) {
-					time = {
-						start: now,
-						period: Math.floor(.3 * STAR_PERIOD + Math.random() * STAR_PERIOD * .7)
-					};
-					starTimes.set(key, time);
-				}
-				const share = Math.min(1, Number(el.dataset.duration) * 1e3 / time.period);
-				if (!(share > 0)) continue;
-				const animation = el.animate([
-					{
-						backgroundPositionX: "0%",
-						offset: 0,
-						easing: `steps(${el.dataset.count}, jump-none)`
-					},
-					{
-						backgroundPositionX: "100%",
-						offset: share
-					},
-					{
-						backgroundPositionX: "100%",
-						offset: 1
-					}
-				], {
-					duration: time.period,
-					iterations: Infinity
-				});
-				animation.currentTime = (now - time.start) % time.period;
-				starAnimations.push(animation);
-			}
-		};
-		win.onRender(startStars);
-		win.onClose(stopStars);
-		win.onHide(() => {
-			for (const animation of starAnimations) animation.pause();
-		});
-		win.onShow(() => {
-			const now = performance.now();
-			for (const time of starTimes.values()) time.start = now;
-			for (const animation of starAnimations) {
-				animation.currentTime = 0;
-				animation.play();
-			}
-		});
-		const heroCard = (x, y, { icon, title, art, checked = false, attrs = "", starKey = "", stars }) => {
-			const bg = piece(art.bg, 8, 8, {
-				render: {
-					width: 80,
-					height: 80
-				},
-				cls: "nxNoHit"
-			});
-			return `<div ${attrs} class="nxBox" title="${escapeAttr(title)}" style="left: ${x}px; top: ${y}px; width: ${CARD}px; height: ${CARD}px;"><div class="nxNoHit" style="position: absolute; inset: 0; ${checked ? `filter: brightness(${PICKED_DIM});` : ""}">` + bg + `<div class="nxP ${pic(icon.key, icon.url)}" style="left: 8px; top: 8px; width: 80px; height: 80px; ${bg ? "" : "background-color: #1b1f45;"} border-radius: 4px;"></div>` + piece(art.frame, 0, 0, {
-				size: [CARD, CARD],
-				fallback: art.frameFallback
-			}) + star(starKey, stars) + (art.level ? plate(art.plate, art.level, art.plateFallback, 28, -10) : "") + "</div>" + (checked ? check(52, 50) : "") + "</div>";
-		};
-		const petCard = (x, y, { icon, title, art, checked = false, attrs = "", starKey = "", stars }) => {
-			const bg = piece(art.bg, 6, 6, {
-				render: {
-					width: 84,
-					height: 84
-				},
-				cls: "nxNoHit",
-				style: `clip-path: ${OCTAGON};`
-			});
-			return `<div ${attrs} class="nxBox" title="${escapeAttr(title)}" style="left: ${x}px; top: ${y}px; width: ${CARD}px; height: ${CARD}px;"><div class="nxNoHit" style="position: absolute; inset: 0; ${checked ? `filter: brightness(${PICKED_DIM});` : ""}">` + bg + `<div class="nxP ${pic(icon.key, icon.url)}" style="left: 6px; top: 6px; width: 84px; height: 84px; ${bg ? "" : "background-color: #1b1f45;"} clip-path: ${OCTAGON};"></div>` + piece(art.frame, 0, 0, {
-				size: [CARD, CARD],
-				fallback: art.frameFallback
-			}) + star(starKey, stars) + (art.level ? plate(art.plate, art.level, art.plateFallback, 28, -10) : "") + "</div>" + (checked ? check(52, 50) : "") + "</div>";
-		};
-		const slotBase = (x, y, octagon = false) => piece(octagon ? "petEmptySlot" : "emptySlot", x, y, {
-			size: [CARD, CARD],
-			fallback: `background: ${EMPTY_SLOT_FALLBACK}; opacity: 0.4; ${octagon ? `clip-path: ${OCTAGON};` : "border-radius: 6px;"}`,
-			cls: "nxNoHit"
-		});
-		const emptySlot = (x, y, attrs = "", octagon = false) => `<div ${attrs} class="nxBox" style="left: ${x}px; top: ${y}px; width: ${CARD}px; height: ${CARD}px;">` + slotBase(0, 0, octagon) + "</div>";
-		return {
-			heroCard,
-			petCard,
-			plate,
-			star,
-			check,
-			slotBase,
-			emptySlot
-		};
-	}
-	var SQUAD_FRAMES = {
-		purple: "linear-gradient(180deg, #E151D2 0%, #DA4BD2 8%, #CC42CE 19%, #C840CB 31%, #C135CE 42%, #B82BCE 53%, #AC21CF 64%, #A418D8 75%, #9A0ED2 86%, #770AB4 100%)",
-		orange: "linear-gradient(180deg, #FDA42B 0%, #FBC170 11%, #FB9E1E 19%, #FD9E1C 28%, #FBAE3C 36%, #FFC069 44%, #DB8A09 53%, #C47602 61%, #9F5802 69%, #864203 78%, #A95403 86%, #DB8906 100%)",
-		red: "linear-gradient(180deg, #F2532E 0%, #E74F2C 11%, #E14925 19%, #D54021 36%, #C9331D 53%, #B72618 69%, #AF1E10 86%, #A41515 100%)",
-		empty: EMPTY_SLOT_FALLBACK
-	};
-	var RANKS$1 = [
-		{
-			rank: 1,
-			label: "80",
-			frame: SQUAD_FRAMES.purple,
-			plate: "linear-gradient(180deg, #d562e0, #7d1aae)",
-			dot: "#b82bce",
-			key: "NX_RANK_PURPLE",
-			gameFrame: "border_hero_purple4",
-			gamePlate: "level_purple",
-			gameBg: "bg_hero_purple"
-		},
-		{
-			rank: 3,
-			label: "100",
-			frame: SQUAD_FRAMES.orange,
-			plate: "linear-gradient(180deg, #ffc15a, #c06a05)",
-			dot: "#f0a020",
-			key: "NX_RANK_YELLOW",
-			gameFrame: "border_hero_gold3",
-			gamePlate: "level_gold",
-			gameBg: "bg_hero_orange"
-		},
-		{
-			rank: 7,
-			label: "130",
-			frame: SQUAD_FRAMES.red,
-			plate: "linear-gradient(180deg, #ff6a48, #a81a12)",
-			dot: "#d63a22",
-			key: "NX_RANK_RED",
-			gameFrame: "border_hero_red3",
-			gamePlate: "level_red",
-			gameBg: "bg_hero_red"
-		}
-	];
-	var PET_GAME_ART = {
-		frame: "border_pet_purple4",
-		bg: "bg_pet_purple"
-	};
-	function rankCardArt(r) {
-		return {
-			bg: r.gameBg,
-			frame: r.gameFrame,
-			plate: r.gamePlate,
-			level: r.label,
-			frameFallback: `border: 5px solid; border-image: ${r.frame} 1;`,
-			plateFallback: r.plate
-		};
-	}
-	var EVENT_PET_ART = {
-		bg: PET_GAME_ART.bg,
-		frame: PET_GAME_ART.frame,
-		plate: "level_purple",
-		level: "130",
-		frameFallback: `background: ${SQUAD_FRAMES.purple}; clip-path: ${OCTAGON}; opacity: 0.35;`,
-		plateFallback: RANKS$1[0].plate
-	};
-	function rankOf(fragments) {
-		const step = rankStep(fragments);
-		return RANKS$1.find((r) => r.rank === step);
-	}
-	function frameFor(fragments) {
-		return rankOf(fragments).frame;
 	}
 	var Reader = class {
 		constructor(bytes, littleEndian) {
@@ -7214,100 +6455,6 @@
 			} : null);
 		}
 		return rendered.get(key);
-	}
-	function handleAsync(handler) {
-		return (...args) => {
-			handler(...args).catch((e) => console.error(e));
-		};
-	}
-	function emptyChapterSettings() {
-		return {
-			team: "",
-			mainPet: 0,
-			talismans: [],
-			minCoins: "",
-			carry: "",
-			sacrifice: "",
-			startRefreshes: "",
-			sacrificeRefreshes: "",
-			sacrificePoint: NX_DEFAULT_SACRIFICE_POINT,
-			pauseAfterBoss: false,
-			buyAnyRandomLots: false,
-			stopIfIncomplete: false,
-			keepExtraCoins: false,
-			manualKeepExtraCoins: true,
-			ascend: "",
-			carryAnyPrice: false,
-			noSacrifice: false,
-			buyPoint: "",
-			buyCount: "",
-			buyHeroes: ""
-		};
-	}
-	function chapterSettingsKey(eventId, chapterId) {
-		return `${NX_SAVE_KEYS.chapterSettings}@${Number(eventId)}/${Number(chapterId)}`;
-	}
-	function eventChapterKey(eventId) {
-		return `${NX_SAVE_KEYS.eventChapter}@${Number(eventId)}`;
-	}
-	function isTrue(value) {
-		return value === true || value === "true";
-	}
-	function text(value, fallback) {
-		if (typeof value === "string") return value;
-		return typeof value === "number" && Number.isFinite(value) ? String(value) : fallback;
-	}
-	function loadChapterSettings(eventId, chapterId) {
-		const empty = emptyChapterSettings();
-		if (!eventId || !chapterId) return empty;
-		const raw = getSaveVal(chapterSettingsKey(eventId, chapterId), null);
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
-		const saved = raw;
-		const point = Number(saved.sacrificePoint);
-		return {
-			team: text(saved.team, empty.team),
-			mainPet: Number(saved.mainPet) || 0,
-			talismans: Array.isArray(saved.talismans) ? saved.talismans.map((id) => Number(id) || 0) : empty.talismans,
-			minCoins: text(saved.minCoins, empty.minCoins),
-			carry: text(saved.carry, empty.carry),
-			sacrifice: text(saved.sacrifice, empty.sacrifice),
-			startRefreshes: text(saved.startRefreshes, empty.startRefreshes),
-			sacrificeRefreshes: text(saved.sacrificeRefreshes, empty.sacrificeRefreshes),
-			sacrificePoint: Number.isInteger(point) && point > 0 ? point : empty.sacrificePoint,
-			pauseAfterBoss: isTrue(saved.pauseAfterBoss),
-			buyAnyRandomLots: isTrue(saved.buyAnyRandomLots),
-			stopIfIncomplete: isTrue(saved.stopIfIncomplete),
-			keepExtraCoins: isTrue(saved.keepExtraCoins),
-			manualKeepExtraCoins: saved.manualKeepExtraCoins === void 0 ? empty.manualKeepExtraCoins : isTrue(saved.manualKeepExtraCoins),
-			ascend: text(saved.ascend, empty.ascend),
-			carryAnyPrice: isTrue(saved.carryAnyPrice),
-			noSacrifice: isTrue(saved.noSacrifice),
-			buyPoint: text(saved.buyPoint, empty.buyPoint),
-			buyCount: text(saved.buyCount, empty.buyCount),
-			buyHeroes: text(saved.buyHeroes, empty.buyHeroes)
-		};
-	}
-	function saveChapterSettings(eventId, chapterId, settings) {
-		if (!eventId || !chapterId) return;
-		setSaveVal(chapterSettingsKey(eventId, chapterId), {
-			...settings,
-			talismans: [...settings.talismans]
-		});
-	}
-	function updateChapterSettings(eventId, chapterId, change) {
-		const next = {
-			...loadChapterSettings(eventId, chapterId),
-			...change
-		};
-		saveChapterSettings(eventId, chapterId, next);
-		return next;
-	}
-	function savedEventChapter(eventId) {
-		if (!eventId) return 0;
-		return Number(getSaveVal(eventChapterKey(eventId), 0)) || 0;
-	}
-	function saveEventChapter(eventId, chapterId) {
-		if (eventId && chapterId) setSaveVal(eventChapterKey(eventId), Number(chapterId));
 	}
 	var SHADOW_DY = 2;
 	var SHADOW_ALPHA = .5;
@@ -8121,6 +7268,1077 @@
 			cls: "nxBox"
 		}) + win.label(text, x + fx, y + fy, fw, fh, 18, color, "", { place: "top" });
 	}
+	var WIN_ID$2 = "nxConfirmWindow";
+	var Z$1 = 10060;
+	var STAGE_W$4 = 640;
+	var STAGE_H$3 = 360;
+	var MAX_SCALE$3 = 1;
+	var FRAME = {
+		x: 7,
+		y: 41,
+		w: 626,
+		h: 312
+	};
+	var HEADER_W$3 = 360;
+	var C$3 = {
+		title: "#ffcf84",
+		text: "#f8e8c1"
+	};
+	var CLICK_GUARD_MS$1 = 400;
+	async function confirmWindow(options) {
+		const win = openGameWindow({
+			id: WIN_ID$2,
+			zIndex: Z$1,
+			stageW: STAGE_W$4,
+			stageH: STAGE_H$3,
+			maxScale: MAX_SCALE$3,
+			library: options.library
+		});
+		const okLabel = (left) => options.countdown && left !== void 0 ? options.countdown.label(left) : options.okText;
+		const { piece, label } = win;
+		const headerX = FRAME.x + FRAME.w / 2 - HEADER_W$3 / 2;
+		const buttonsY = FRAME.y + FRAME.h - 72;
+		win.render(piece("PopupBG_12_12_12_12", FRAME.x + 13, FRAME.y + 14, {
+			render: {
+				width: FRAME.w - 26,
+				height: FRAME.h - 22
+			},
+			size: [FRAME.w - 26, FRAME.h - 22],
+			fallback: "background: #190e08; border-radius: 10px;"
+		}) + piece("mainframeSep_64_64_2_2", FRAME.x, FRAME.y, {
+			render: {
+				width: FRAME.w,
+				height: FRAME.h
+			},
+			size: [FRAME.w, FRAME.h],
+			fallback: "border: 3px solid #ce9767; border-radius: 12px;",
+			cls: "nxNoHit"
+		}) + piece("header_178_178_2", headerX, 14, {
+			render: { width: HEADER_W$3 },
+			size: [HEADER_W$3, 56],
+			fallback: "background: linear-gradient(180deg, #8a5a2a, #4a2a10); border-radius: 10px;",
+			cls: "nxNoHit"
+		}) + label(options.title, headerX + 50, 14, 260, 56, 22, C$3.title) + piece("closeButton_32", FRAME.x + FRAME.w - 43, 26, {
+			size: [46, 46],
+			fallback: "background: #8a1c12; border: 2px solid #ce9767; border-radius: 50%; color: #fff; font: 700 20px/42px sans-serif; text-align: center;",
+			inner: "✕",
+			attrs: "data-cancel=\"1\"",
+			cls: "nxBox"
+		}) + `<div data-slot="text" style="position: absolute; left: ${FRAME.x + 40}px; top: ${FRAME.y + 44}px; width: ${FRAME.w - 80}px; height: ${buttonsY - FRAME.y - 56}px; display: flex; align-items: center; justify-content: center; text-align: center; font: 16px/1.45 sans-serif; color: ${C$3.text}; user-select: text;"><div>${options.text}</div></div>` + win.part("data-part=\"ok\"", mediumButton(win, "green", STAGE_W$4 / 2 - 150, buttonsY, okLabel(options.countdown?.seconds), "data-ok=\"1\"")) + mediumButton(win, "boring", 330, buttonsY, options.cancelText, "data-cancel=\"1\""));
+		win.paintTexts();
+		return await new Promise((resolve) => {
+			let done = false;
+			let timer = null;
+			const answer = (value) => {
+				if (done) return;
+				done = true;
+				if (timer) clearInterval(timer);
+				window.removeEventListener("keydown", onKey, true);
+				window.removeEventListener("keyup", onKey, true);
+				win.close();
+				resolve(value);
+			};
+			const onKey = (event) => {
+				if (event.key !== "Escape") return;
+				event.stopPropagation();
+				event.preventDefault();
+				if (event.type === "keyup") answer(false);
+			};
+			window.addEventListener("keydown", onKey, true);
+			window.addEventListener("keyup", onKey, true);
+			const openedAt = performance.now();
+			win.root.addEventListener("click", (event) => {
+				if (event.detail > 1 || performance.now() - openedAt < CLICK_GUARD_MS$1) return;
+				const at = (selector) => event.target.closest(selector);
+				if (at("[data-ok]")) answer(true);
+				else if (at("[data-cancel]")) answer(false);
+			});
+			win.onClose(() => answer(false));
+			if (options.countdown) {
+				let left = options.countdown.seconds;
+				timer = setInterval(() => {
+					left--;
+					if (left <= 0) {
+						answer(true);
+						return;
+					}
+					const ok = win.stage.querySelector("[data-part=\"ok\"]");
+					if (!ok) return;
+					win.render(mediumButton(win, "green", STAGE_W$4 / 2 - 150, buttonsY, okLabel(left), "data-ok=\"1\""), ok);
+					win.paintTexts([ok]);
+				}, 1e3);
+			}
+		});
+	}
+	var confirmDialog = { run: confirmWindow };
+	var iconUrls = new Map();
+	function toBlobUrl(data) {
+		return URL.createObjectURL(new Blob([data], { type: "image/png" }));
+	}
+	function pngBytes(canvas) {
+		const url = canvas.toDataURL("image/png");
+		const bin = atob(url.slice(url.indexOf(",") + 1));
+		const bytes = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+		return bytes;
+	}
+	async function loadUnitIcons(ids) {
+		const missing = [...new Set(ids.map(Number))].filter((id) => !iconUrls.has(id));
+		if (missing.length) {
+			const records = await readCacheRecords(missing.map((id) => `hero_icons/${id}.png`));
+			for (let i = 0; i < missing.length; i++) {
+				const data = records[i]?.data;
+				iconUrls.set(missing[i], data ? toBlobUrl(data) : await downloadUrlFor(`hero_icons/${missing[i]}.png`));
+			}
+		}
+		return Object.fromEntries(ids.map((id) => [Number(id), iconUrls.get(Number(id)) ?? ""]));
+	}
+	async function loadFavorSkillIcons(petIds) {
+		const out = {};
+		for (const raw of petIds) {
+			const id = Number(raw);
+			const key = `skill:${id}`;
+			if (!iconUrls.has(key)) {
+				const skillId = heroById(id)?.skill?.[4];
+				const texture = skillId ? skillById(skillId)?.icon_assetTexture : "";
+				let url = "";
+				if (texture) {
+					const path = `skill_icons/${texture}.png`;
+					const [record] = await readCacheRecords([path]);
+					url = record?.data ? toBlobUrl(record.data) : await downloadUrlFor(path);
+				}
+				iconUrls.set(key, url);
+			}
+			out[id] = iconUrls.get(key);
+		}
+		return out;
+	}
+	var heroAtlas = null;
+	var ATLAS_XML = "hero_icons_only/hero_icons_only.xml";
+	var ATLAS_IMAGE = "hero_icons_only/hero_icons_only.avif";
+	async function gameFileBytes(path, cached) {
+		if (cached?.data) return cached.data;
+		try {
+			const url = await downloadUrlFor(path);
+			if (!url) return null;
+			const answer = await fetch(url);
+			return answer.ok ? await answer.arrayBuffer() : null;
+		} catch (e) {
+			console.error(e);
+			return null;
+		}
+	}
+	async function loadHeroAtlas() {
+		const [xmlRecord, imageRecord] = await readCacheRecords([ATLAS_XML, ATLAS_IMAGE]);
+		const [xml, image] = await Promise.all([gameFileBytes(ATLAS_XML, xmlRecord), gameFileBytes(ATLAS_IMAGE, imageRecord)]);
+		if (!xml || !image) return null;
+		const text = new TextDecoder().decode(new Uint8Array(xml));
+		const frames = new Map();
+		for (const m of text.matchAll(/<SubTexture name="([^"]+)" x="(\d+)" y="(\d+)" width="(\d+)" height="(\d+)"/g)) frames.set(m[1], {
+			x: Number(m[2]),
+			y: Number(m[3]),
+			w: Number(m[4]),
+			h: Number(m[5])
+		});
+		return {
+			bitmap: await createImageBitmap(new Blob([image], { type: "image/avif" })),
+			frames
+		};
+	}
+	async function loadHeroIcons(ids, size = 112) {
+		heroAtlas ??= loadHeroAtlas().catch((e) => {
+			console.error(e);
+			return null;
+		});
+		const atlas = await heroAtlas;
+		if (!atlas) heroAtlas = null;
+		const out = {};
+		for (const raw of ids) {
+			const id = Number(raw);
+			const key = `hero:${id}:${size}`;
+			if (!iconUrls.has(key)) {
+				const name = heroById(id)?.iconAssetTexture ?? String(id).padStart(4, "0");
+				const frame = atlas?.frames.get(String(name));
+				let url = "";
+				if (frame) {
+					const canvas = document.createElement("canvas");
+					canvas.width = size;
+					canvas.height = size;
+					canvas.getContext("2d").drawImage(atlas.bitmap, frame.x, frame.y, frame.w, frame.h, 0, 0, size, size);
+					url = toBlobUrl(pngBytes(canvas));
+				}
+				if (url) iconUrls.set(key, url);
+			}
+			out[id] = iconUrls.get(key) ?? "";
+		}
+		return out;
+	}
+	var ICON$1 = 40;
+	var PROGRESS_PER_ROW = 5;
+	var TILE = 44;
+	var GAP = 4;
+	var PROGRESS_WIDTH = 236;
+	var PIN_SVG = "<svg width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" style=\"position: absolute; right: -1px; top: -5px;\"><path d=\"M10.5 1.5l4 4-1.6.6-2.7 2.7.5 3.3-1.4 1.4-2.8-2.8-3.6 3.6-.9-.9 3.6-3.6-2.8-2.8 1.4-1.4 3.3.5 2.7-2.7z\" fill=\"#e5533d\" stroke=\"#3a1a0e\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/></svg>";
+	function groupTitle(kind) {
+		switch (kind) {
+			case "team": return I18N("NX_PROGRESS_TEAM");
+			case "carry": return I18N("NX_PROGRESS_CARRY");
+			case "sacrifice": return I18N("NX_PROGRESS_SACRIFICE");
+			case "pets": return I18N("NX_PROGRESS_PETS");
+		}
+	}
+	function tileHtml(id, icon, label, color, dim, pin) {
+		const filter = dim ? "filter: grayscale(0.8) brightness(0.6);" : "";
+		const picture = icon ? `<img src="${escapeAttr(icon)}" alt="" style="display: block; width: ${ICON$1}px; height: ${ICON$1}px; border-radius: 6px; ${filter}">` : `<div style="width: ${ICON$1}px; height: ${ICON$1}px; border-radius: 6px; background: #3a2414; ${filter}"></div>`;
+		return `<div data-unit="${id}" title="${escapeAttr(unitName(id))}" style="width: ${TILE}px; text-align: center;"><div style="position: relative; width: ${ICON$1}px; height: ${ICON$1}px; margin: 0 auto; border: 1px solid #ce976799; border-radius: 7px;">${picture}${pin ? PIN_SVG : ""}</div><div style="font-size: 11px; line-height: 14px; color: ${color};">${label}</div></div>`;
+	}
+	function progressTileHtml(id, need, state, icon) {
+		const owned = Number(state.owned[id] ?? 0);
+		const pinned = Number(state.pinned[id] ?? 0);
+		const isPinned = pinned > 0;
+		const have = isPinned ? owned + pinned : owned;
+		const color = isPinned ? "#c9b18a" : have >= need ? "LimeGreen" : "#fbe0ac";
+		return tileHtml(id, icon, `${have}/${need}`, color, isPinned || owned <= 0, isPinned);
+	}
+	function extraTileHtml(id, count, icon) {
+		return tileHtml(id, icon, `×${count}`, "#fbe0ac", false, false);
+	}
+	function smallIconHtml(id, icon) {
+		const box = "display: inline-block; width: 22px; height: 22px; border-radius: 4px; vertical-align: middle;";
+		if (id <= 0) return `<span style="${box} background: #3a2414; text-align: center; line-height: 22px;">?</span>`;
+		if (!icon) return `<span data-icon="${id}" style="${box} background: #3a2414;"></span>`;
+		return `<img data-icon="${id}" src="${escapeAttr(icon)}" alt="" title="${escapeAttr(unitName(id))}" style="${box}">`;
+	}
+	function unitEventHtml(event, icons) {
+		return `${Object.entries(event.units).map(([raw, count]) => {
+			const id = Number(raw);
+			const many = Number(count) > 1 ? `<span style="font-size: 11px; vertical-align: middle;">×${Number(count)}</span>` : "";
+			return smallIconHtml(id, icons[id] ?? "") + many;
+		}).join(" ")} ${eventText(event)}`;
+	}
+	function unpinReasonText(reason) {
+		switch (reason) {
+			case "cheaper": return I18N("NX_UNPIN_CHEAPER");
+			case "notNeeded": return I18N("NX_UNPIN_NOT_NEEDED");
+			case "refresh": return I18N("NX_UNPIN_REFRESH");
+			default: return "";
+		}
+	}
+	function eventText(event) {
+		const coins = event.coins;
+		switch (event.kind) {
+			case "pin": return I18N("NX_EVENT_PIN", { coins });
+			case "unpin": {
+				const reason = unpinReasonText(event.reason);
+				return I18N("NX_EVENT_UNPIN", { coins }) + (reason ? ` — ${reason}` : "");
+			}
+			case "buy": return I18N("NX_EVENT_BUY", { coins });
+			case "sell": return I18N("NX_EVENT_SELL", { coins });
+		}
+	}
+	function carryOwned(state) {
+		const out = { ...state.owned };
+		for (const [id, count] of Object.entries(state.teamOwned ?? {})) out[id] = Math.max(Number(out[id] ?? 0), Number(count));
+		return out;
+	}
+	function groupHtml(title, tiles) {
+		return `<div style="margin-bottom: 6px;"><div style="font-size: 11px; color: #e8c9a0; margin-bottom: 3px;">${title}</div><div style="display: grid; grid-template-columns: repeat(${PROGRESS_PER_ROW}, ${TILE}px); gap: ${GAP}px;">${tiles}</div></div>`;
+	}
+	function progressColumnHtml(groups, state, icons) {
+		const plan = groups.map((group) => {
+			const own = group.units.map((unit) => unit.id);
+			const fighters = group.fighters ? (state.team?.length ? state.team : startTeam(own, state.owned, group.fighters)).filter((id) => !own.includes(id)).map((id) => ({
+				id,
+				need: 1
+			})) : [];
+			const units = [...group.units, ...fighters];
+			if (!units.length) return "";
+			return groupHtml(groupTitle(group.kind), units.map((unit) => progressTileHtml(unit.id, unit.need, group.kind === "carry" ? {
+				owned: carryOwned(state),
+				pinned: {}
+			} : state, icons[unit.id] ?? "")).join(""));
+		}).join("");
+		const extra = extraPets(groups, state.owned);
+		if (extra.length === 0) return plan;
+		return plan + groupHtml(I18N("NX_PROGRESS_EXTRA"), extra.map((unit) => extraTileHtml(unit.id, unit.count, icons[unit.id] ?? "")).join(""));
+	}
+	var NX_RUN_LOG_ID = "nxRunLog";
+	var WIDTH = 420;
+	var CHROME = 24;
+	var BODY_GAP = 18;
+	var WIDTH_WITH_PROGRESS = CHROME + PROGRESS_WIDTH + BODY_GAP + 320;
+	var BRIEF_HEIGHT = 24;
+	var EDGE = 4;
+	var BOTTOM_SLACK = 2;
+	function clampToViewport(position, width, height, viewWidth, viewHeight) {
+		const fit = (value, size, view) => {
+			const max = Math.max(EDGE, (Number.isFinite(view) ? view : 0) - (Number.isFinite(size) ? size : 0) - EDGE);
+			return Math.round(Math.min(max, Math.max(EDGE, Number.isFinite(value) ? value : EDGE)));
+		};
+		return {
+			left: fit(position.left, width, viewWidth),
+			top: fit(position.top, height, viewHeight)
+		};
+	}
+	function oneLine(html) {
+		return html.replace(/\s*<br\s*\/?>\s*/gi, " · ");
+	}
+	function savedPosition() {
+		const saved = typeof getSaveVal === "function" ? getSaveVal(NX_SAVE_KEYS.logPosition, null) : null;
+		if (!saved || !Number.isFinite(saved.left) || !Number.isFinite(saved.top)) return null;
+		return {
+			left: Number(saved.left),
+			top: Number(saved.top)
+		};
+	}
+	var PANEL_STYLE = [
+		"position: fixed",
+		"right: 110px",
+		"top: 60px",
+		`width: ${WIDTH}px`,
+		"max-height: calc(100vh * 2 / 3)",
+		"display: flex",
+		"flex-direction: column",
+		"box-sizing: border-box",
+		"padding: 8px 10px",
+		"background: #190e08e6",
+		"border: 2px solid #ce9767",
+		"border-radius: 8px",
+		"color: #fbe0ac",
+		"font: 600 13px sans-serif",
+		"letter-spacing: 0.5px",
+		"z-index: 9999"
+	].join("; ");
+	var BUTTON_STYLE = [
+		"background: #3a2414",
+		"color: #fbe0ac",
+		"border: 1px solid #ce9767",
+		"border-radius: 5px",
+		"padding: 2px 12px",
+		"font: inherit",
+		"cursor: pointer"
+	].join("; ");
+	var RunLog = class {
+		box = null;
+		live = null;
+		titleHtml = "";
+		coinTarget = null;
+		briefHtml = "";
+		lastHtml = "";
+		collapsed = false;
+		position = null;
+		detach = [];
+		groups = [];
+		state = {
+			owned: {},
+			pinned: {}
+		};
+		icons = {};
+		drawn = "";
+		open(onStop) {
+			document.getElementById(NX_RUN_LOG_ID)?.remove();
+			const root = document.createElement("div");
+			root.id = NX_RUN_LOG_ID;
+			root.setAttribute("style", PANEL_STYLE);
+			root.innerHTML = `<div data-part="head" style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px; cursor: move; user-select: none; touch-action: none;"><div data-part="title" style="flex: 1; min-width: 0; font-size: 15px; color: #ffcf84; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div><button data-part="collapse" type="button" style="${BUTTON_STYLE}; padding: 2px 8px;"></button><button data-part="stop" type="button" style="${BUTTON_STYLE}"></button></div><div data-part="brief" style="display: none; height: ${BRIEF_HEIGHT}px; line-height: ${BRIEF_HEIGHT}px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div><div data-part="last" style="display: none; font-size: 12px; color: #e0a0a0; margin-bottom: 6px;"></div><div data-part="body" style="flex: 1; min-height: 0; display: flex; gap: ${BODY_GAP}px; margin-top: 8px;"><div data-part="progress" style="display: none; flex: none; width: ${PROGRESS_WIDTH}px; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #c49359 #190e08;"></div><div style="flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;"><div data-part="list" style="flex: 1; overflow-y: auto; min-height: 40px; scrollbar-width: thin; scrollbar-color: #c49359 #190e08;"></div><div data-part="footer" style="display: none; margin-top: 6px; padding-top: 6px; border-top: 1px solid #ce976766;"></div></div></div>`;
+			document.body.append(root);
+			const part = (name) => root.querySelector(`[data-part="${name}"]`);
+			const box = {
+				root,
+				head: part("head"),
+				title: part("title"),
+				collapse: part("collapse"),
+				stop: part("stop"),
+				brief: part("brief"),
+				last: part("last"),
+				body: part("body"),
+				progress: part("progress"),
+				list: part("list"),
+				footer: part("footer")
+			};
+			this.box = box;
+			this.live = null;
+			this.titleHtml = "";
+			this.briefHtml = "";
+			box.stop.textContent = I18N("NX_LOG_STOP");
+			box.stop.addEventListener("click", () => {
+				this.stopping();
+				onStop();
+			});
+			box.collapse.addEventListener("click", () => this.setCollapsed(!this.collapsed, true));
+			this.setCollapsed(typeof getSaveVal === "function" && getSaveVal(NX_SAVE_KEYS.logCollapsed, false) === true, false);
+			this.enableDrag(box);
+			const saved = savedPosition();
+			if (saved) this.place(saved);
+			this.keepOnScreen(box);
+		}
+		stopping() {
+			if (!this.box) return;
+			this.box.stop.textContent = I18N("NX_LOG_STOPPING");
+			this.box.stop.disabled = true;
+		}
+		isOpen() {
+			return this.box !== null;
+		}
+		startAttempt(attempt, lastFailure) {
+			const box = this.box;
+			if (!box) return;
+			this.titleHtml = I18N("NX_ATTEMPT", { attempt });
+			box.title.innerHTML = this.titleHtml + this.targetHtml();
+			box.list.innerHTML = "";
+			box.footer.innerHTML = "";
+			box.footer.style.display = "none";
+			this.live = null;
+			this.lastHtml = "";
+			this.setBrief("");
+			this.units({
+				owned: {},
+				pinned: {}
+			});
+			if (lastFailure) {
+				box.last.innerHTML = I18N("NX_LOG_LAST_FAIL", lastFailure);
+				box.last.style.display = this.collapsed ? "none" : "";
+			} else {
+				box.last.innerHTML = "";
+				box.last.style.display = "none";
+			}
+		}
+		plan(groups) {
+			const box = this.box;
+			if (!box) return;
+			this.groups = groups;
+			const shown = groups.length > 0;
+			box.progress.style.display = shown ? "" : "none";
+			box.root.style.width = `${shown ? WIDTH_WITH_PROGRESS : WIDTH}px`;
+			this.drawn = "";
+			this.drawProgress();
+			if (this.position) this.place(this.position);
+			if (!shown) return;
+			this.loadIcons(groups.flatMap((group) => group.units.map((unit) => unit.id))).catch((e) => console.error(e));
+		}
+		async loadIcons(ids) {
+			const missing = [...new Set(ids)].filter((id) => id > 0 && !(id in this.icons));
+			if (!missing.length) return;
+			const heroes = missing.filter((id) => id < NX_PET_ID_THRESHOLD);
+			const pets = missing.filter((id) => id > NX_PET_ID_THRESHOLD);
+			const [heroIcons, petIcons] = await Promise.all([loadHeroIcons(heroes, 80), loadUnitIcons(pets)]);
+			this.icons = {
+				...this.icons,
+				...heroIcons,
+				...petIcons
+			};
+			this.drawn = "";
+			this.drawProgress();
+		}
+		unitEvent(event) {
+			const box = this.box;
+			if (!box) return;
+			const html = unitEventHtml(event, this.icons);
+			const element = this.addLine(box, html);
+			this.lastHtml = html;
+			this.setBrief(html);
+			const ids = Object.keys(event.units).map(Number);
+			if (ids.every((id) => id <= 0 || id in this.icons)) return;
+			this.loadIcons(ids).then(() => {
+				const fresh = unitEventHtml(event, this.icons);
+				element.innerHTML = fresh;
+				if (this.briefHtml === html) this.setBrief(fresh);
+			}).catch((e) => console.error(e));
+		}
+		units(state) {
+			this.state = {
+				owned: { ...state.owned },
+				pinned: { ...state.pinned },
+				...state.team ? { team: [...state.team] } : {},
+				...state.teamOwned ? { teamOwned: { ...state.teamOwned } } : {}
+			};
+			this.drawProgress();
+			if (this.groups.length === 0) return;
+			const missing = [...extraPets(this.groups, this.state.owned), ...extraHeroes(this.groups, this.state.owned)].map((unit) => unit.id).filter((id) => !(id in this.icons));
+			if (missing.length) this.loadIcons(missing).catch((e) => console.error(e));
+		}
+		drawProgress() {
+			const box = this.box;
+			if (!box || this.groups.length === 0) return;
+			const html = progressColumnHtml(this.groups, this.state, this.icons);
+			if (html === this.drawn) return;
+			this.drawn = html;
+			box.progress.innerHTML = html;
+		}
+		status(point, coins, peak = null) {
+			const box = this.box;
+			if (!box || !this.titleHtml) return;
+			if (!point) {
+				box.title.innerHTML = this.titleHtml + this.targetHtml();
+				return;
+			}
+			const money = peak == null ? I18N("NX_LOG_COINS", { coins }) : I18N("NX_LOG_COINS_PEAK", {
+				coins,
+				peak
+			});
+			const parts = [I18N("NX_LOG_POINT", { point }), money];
+			box.title.innerHTML = `${this.titleHtml}<span style="font-size: 12px; color: #e8c9a0;"> · ${parts.join(" · ")}</span>${this.targetHtml()}`;
+		}
+		target(target) {
+			this.coinTarget = target;
+		}
+		targetHtml() {
+			const target = this.coinTarget;
+			if (!target) return "";
+			const text = target.to == null ? I18N("NX_LOG_TARGET_MIN", { from: target.from }) : I18N("NX_LOG_TARGET", {
+				from: target.from,
+				to: target.to
+			});
+			return `<span title="${escapeAttr(I18N("NX_LOG_TARGET_HINT", { percent: target.percent }))}" style="font-size: 12px; color: #e8c9a0;"> ${text}</span>`;
+		}
+		addLine(box, html) {
+			const line = document.createElement("div");
+			line.style.margin = "2px 0";
+			line.innerHTML = html;
+			box.list.append(line);
+			box.list.scrollTop = box.list.scrollHeight;
+			return line;
+		}
+		line(html, liveKey = null, important = false) {
+			const box = this.box;
+			if (!box) return;
+			this.lastHtml = oneLine(html);
+			if (important) this.setBrief(html);
+			else if (!this.briefHtml) box.brief.innerHTML = this.lastHtml;
+			if (liveKey) {
+				const live = this.live;
+				if (live && live.key === liveKey && live.element.isConnected) {
+					this.keepBottom(box, () => {
+						live.element.innerHTML = html;
+					});
+					return;
+				}
+				this.live = {
+					key: liveKey,
+					element: this.addLine(box, html)
+				};
+				return;
+			}
+			this.live = null;
+			this.addLine(box, html);
+		}
+		keepBottom(box, change) {
+			const list = box.list;
+			const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight <= BOTTOM_SLACK;
+			change();
+			if (atBottom) list.scrollTop = list.scrollHeight;
+		}
+		fail(html) {
+			const box = this.box;
+			if (!box) return;
+			this.live = null;
+			box.footer.innerHTML = `<div style="color: #ff6b6b;">${html}</div><div data-part="timer" style="margin-top: 4px;"></div>`;
+			box.footer.style.display = "";
+			this.setBrief(`<span style="color: #ff6b6b;">${html}</span>`);
+		}
+		async countdown(seconds, stopped) {
+			const finish = Date.now() + seconds * 1e3;
+			const timer = this.box?.footer.querySelector("[data-part=\"timer\"]") ?? null;
+			const reason = this.briefHtml;
+			while (Date.now() < finish) {
+				if (stopped()) return false;
+				const text = I18N("NX_COOLDOWN", { seconds: ((finish - Date.now()) / 1e3).toFixed(1) });
+				if (timer) timer.textContent = text;
+				if (this.collapsed && this.box) this.box.brief.innerHTML = reason ? `${reason} · ${text}` : text;
+				await sleep(100);
+			}
+			if (timer) timer.textContent = "";
+			if (this.box) this.box.brief.innerHTML = this.briefHtml || this.lastHtml;
+			return !stopped();
+		}
+		close() {
+			for (const undo of this.detach.splice(0)) undo();
+			this.box?.root.remove();
+			this.box = null;
+			this.live = null;
+		}
+		setBrief(html) {
+			this.briefHtml = oneLine(html);
+			if (this.box) this.box.brief.innerHTML = this.briefHtml || this.lastHtml;
+		}
+		setCollapsed(collapsed, save) {
+			const box = this.box;
+			if (!box) return;
+			this.collapsed = collapsed;
+			const shown = (element, visible) => {
+				element.style.display = visible ? "" : "none";
+			};
+			shown(box.brief, collapsed);
+			box.body.style.display = collapsed ? "none" : "flex";
+			shown(box.last, !collapsed && Boolean(box.last.innerHTML));
+			if (!collapsed) box.list.scrollTop = box.list.scrollHeight;
+			box.collapse.textContent = collapsed ? "+" : "−";
+			box.collapse.title = I18N(collapsed ? "NX_LOG_EXPAND" : "NX_LOG_COLLAPSE");
+			if (save && typeof setSaveVal === "function") setSaveVal(NX_SAVE_KEYS.logCollapsed, collapsed);
+			if (this.position) this.place(this.position);
+		}
+		place(position) {
+			const box = this.box;
+			if (!box || typeof window === "undefined") return;
+			const next = clampToViewport(position, box.root.offsetWidth, box.root.offsetHeight, window.innerWidth, window.innerHeight);
+			box.root.style.right = "auto";
+			box.root.style.left = `${next.left}px`;
+			box.root.style.top = `${next.top}px`;
+			this.position = next;
+		}
+		enableDrag(box) {
+			box.head.addEventListener("pointerdown", (event) => {
+				if (event.button !== 0 || event.target?.closest?.("button")) return;
+				const rect = box.root.getBoundingClientRect();
+				const dx = event.clientX - rect.left;
+				const dy = event.clientY - rect.top;
+				try {
+					box.head.setPointerCapture?.(event.pointerId);
+				} catch {}
+				event.preventDefault();
+				const move = (e) => this.place({
+					left: e.clientX - dx,
+					top: e.clientY - dy
+				});
+				const end = () => {
+					box.head.removeEventListener("pointermove", move);
+					box.head.removeEventListener("pointerup", end);
+					box.head.removeEventListener("pointercancel", end);
+					if (this.position && typeof setSaveVal === "function") setSaveVal(NX_SAVE_KEYS.logPosition, this.position);
+				};
+				box.head.addEventListener("pointermove", move);
+				box.head.addEventListener("pointerup", end);
+				box.head.addEventListener("pointercancel", end);
+			});
+		}
+		keepOnScreen(box) {
+			if (typeof window === "undefined") return;
+			const refit = () => {
+				if (!box.root.isConnected) {
+					for (const undo of this.detach.splice(0)) undo();
+					return;
+				}
+				if (this.position && this.box === box) this.place(this.position);
+			};
+			window.addEventListener("resize", refit);
+			this.detach.push(() => window.removeEventListener("resize", refit));
+			if (typeof ResizeObserver === "function") {
+				const observer = new ResizeObserver(refit);
+				observer.observe(box.root);
+				this.detach.push(() => observer.disconnect());
+			}
+		}
+	};
+	function afterBossReportHtml(report) {
+		const small = (lines) => lines.map((e) => `<div style="font-size: 13px;">${e}</div>`).join("");
+		const green = (value) => `<span style="color: LimeGreen;">${value}</span>`;
+		return `<div style="text-align: left;"><div style="font-size: 20px;">${I18N("NX_REPORT_COINS", { coins: green(report.coins) })}</div><div style="margin-top: 10px;">${I18N("NX_REPORT_BOOKS")}</div>` + small(report.bookLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_PINNED", { count: green(report.pinnedLines.length) })}</div>` + small(report.pinnedLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_TEAM")}</div>` + small(report.heroLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_PETS")}</div>` + small(report.petLines) + `<div style="margin-top: 10px;">${I18N("NX_REPORT_CARRY")}</div>` + small(report.carryLines) + "</div>";
+	}
+	var RunWindows = class {
+		log = new RunLog();
+		onStop = () => {};
+		open(onStop) {
+			this.onStop = onStop;
+			this.log.open(onStop);
+		}
+		attemptStart(attempt, lastFailure) {
+			this.log.startAttempt(attempt, lastFailure);
+		}
+		line(text, liveKey, important = false) {
+			if (this.log.isOpen()) {
+				this.log.line(text, liveKey, important);
+				return;
+			}
+			setProgress(text, false, this.onStop);
+		}
+		status(status) {
+			this.log.status(status.point, status.coins, status.peak ?? null);
+		}
+		plan(groups) {
+			this.log.plan(groups);
+		}
+		target(target) {
+			this.log.target(target);
+		}
+		units(state) {
+			this.log.units(state);
+		}
+		unitEvent(event) {
+			this.log.unitEvent(event);
+		}
+		fail(text) {
+			this.log.fail(text);
+		}
+		countdown(seconds, stopped) {
+			return this.log.countdown(seconds, stopped);
+		}
+		async notice(text, error) {
+			setProgress("", true);
+			await popup.confirm(failureHtml(text, error));
+		}
+		async askAfterBoss(report) {
+			setProgress("", true);
+			return await popup.confirm(I18N("NX_AFTER_BOSS_REPORT", {
+				attempt: report.attempt,
+				body: afterBossReportHtml(report)
+			}), [{
+				msg: I18N("NX_CONTINUE"),
+				result: "continue",
+				color: "green"
+			}, {
+				msg: I18N("NX_HALT"),
+				result: "halt",
+				isCancel: true,
+				color: "red"
+			}]) === "continue" ? "continue" : "halt";
+		}
+		async serverPause(seconds, reason) {
+			setProgress("", true);
+			const library = await loadGameGui();
+			return await confirmDialog.run({
+				library,
+				title: I18N("NX_REFUSAL_TITLE"),
+				text: I18N("NX_REFUSAL_TEXT", {
+					reason: escapeAttr(reason),
+					seconds
+				}),
+				okText: I18N("NX_REFUSAL_CONTINUE", { left: seconds }),
+				cancelText: I18N("NX_REFUSAL_STOP"),
+				countdown: {
+					seconds,
+					label: (left) => I18N("NX_REFUSAL_CONTINUE", { left })
+				}
+			}) ? "continue" : "stop";
+		}
+		close() {
+			this.log.close();
+		}
+		replacing() {
+			this.log.stopping();
+			this.log.line(I18N("NX_REPLACING"), null);
+		}
+	};
+	var CARD = 96;
+	var OCTAGON = "polygon(22% 0, 78% 0, 100% 22%, 100% 78%, 78% 100%, 22% 100%, 0 78%, 0 22%)";
+	var EMPTY_SLOT_FALLBACK = "linear-gradient(180deg, #4a3a5c 0%, #2a2038 100%)";
+	var PET_HEAD_FILE = "js/pet_icons/pet_icons";
+	var petHeadSymbol = (petId) => `pet_50_${petId}`;
+	var PICKED_DIM = .55;
+	var STAR_ANIM = ["epic_star_icon_mid_animated", {
+		frames: 100,
+		every: 2,
+		scale: .9,
+		renderScale: 1.5
+	}];
+	var STAR_PERIOD = 6e3;
+	function gameCards(win) {
+		const { piece, pic, label, animClass } = win;
+		const plate = (symbol, value, fallbackBg, x, y) => piece(symbol, x, y, {
+			size: [40, 28],
+			fallback: `background: ${fallbackBg}; border-radius: 5px; border: 1px solid #000;`,
+			cls: "nxNoHit"
+		}) + label(value, x + 1, y - 2, 40, 28, 20, "#fff", "", {
+			place: "anchor",
+			drop: true
+		});
+		const check = (x, y) => piece("iconV", x, y, {
+			size: [44, 40],
+			fallback: "color: #5fe02a; font: 700 34px/40px sans-serif; text-align: center;",
+			inner: "✔",
+			cls: "nxNoHit"
+		});
+		const star = (key, count = 6) => {
+			if (count >= 1 && count < 6) return starRow(count);
+			const a = animClass(STAR_ANIM[0], STAR_ANIM[1]);
+			if (!a) return piece("epic_star_icon_small", 29, 78, { cls: "nxNoHit" });
+			return `<div class="nxP nxNoHit ${a.cls}" data-star="${key}" data-count="${a.count}" data-duration="${a.duration}" style="left: ${CARD / 2 - a.width / 2}px; top: ${102 - a.height}px; width: ${a.width}px; height: ${a.height}px; background-repeat: no-repeat;"></div>`;
+		};
+		const starRow = (count) => {
+			const a = win.art("starIcon");
+			const overlap = count === 5 ? 5 : 3;
+			if (!a) return `<div class="nxP nxNoHit" style="left: 0; top: 82px; width: ${CARD}px; text-align: center; color: #ffd84a; font: 700 14px/18px sans-serif; text-shadow: 0 0 2px #000;">${"★".repeat(count)}</div>`;
+			const width = count * a.width - (count - 1) * overlap;
+			const left = CARD / 2 - width / 2;
+			return Array.from({ length: count }, (_, i) => piece("starIcon", left + i * (a.width - overlap) - a.x, 102 - a.height - a.y, { cls: "nxNoHit" })).join("");
+		};
+		const starTimes = new Map();
+		let starAnimations = [];
+		const stopStars = () => {
+			for (const animation of starAnimations) animation.cancel();
+			starAnimations = [];
+		};
+		const startStars = (container) => {
+			starAnimations = starAnimations.filter((animation) => {
+				if (animation.effect?.target?.isConnected) return true;
+				animation.cancel();
+				return false;
+			});
+			const now = performance.now();
+			for (const el of container.querySelectorAll("[data-star]")) {
+				const key = el.dataset.star ?? "";
+				let time = starTimes.get(key);
+				if (!time) {
+					time = {
+						start: now,
+						period: Math.floor(.3 * STAR_PERIOD + Math.random() * STAR_PERIOD * .7)
+					};
+					starTimes.set(key, time);
+				}
+				const share = Math.min(1, Number(el.dataset.duration) * 1e3 / time.period);
+				if (!(share > 0)) continue;
+				const animation = el.animate([
+					{
+						backgroundPositionX: "0%",
+						offset: 0,
+						easing: `steps(${el.dataset.count}, jump-none)`
+					},
+					{
+						backgroundPositionX: "100%",
+						offset: share
+					},
+					{
+						backgroundPositionX: "100%",
+						offset: 1
+					}
+				], {
+					duration: time.period,
+					iterations: Infinity
+				});
+				animation.currentTime = (now - time.start) % time.period;
+				starAnimations.push(animation);
+			}
+		};
+		win.onRender(startStars);
+		win.onClose(stopStars);
+		win.onHide(() => {
+			for (const animation of starAnimations) animation.pause();
+		});
+		win.onShow(() => {
+			const now = performance.now();
+			for (const time of starTimes.values()) time.start = now;
+			for (const animation of starAnimations) {
+				animation.currentTime = 0;
+				animation.play();
+			}
+		});
+		const heroCard = (x, y, { icon, title, art, checked = false, attrs = "", starKey = "", stars }) => {
+			const bg = piece(art.bg, 8, 8, {
+				render: {
+					width: 80,
+					height: 80
+				},
+				cls: "nxNoHit"
+			});
+			return `<div ${attrs} class="nxBox" title="${escapeAttr(title)}" style="left: ${x}px; top: ${y}px; width: ${CARD}px; height: ${CARD}px;"><div class="nxNoHit" style="position: absolute; inset: 0; ${checked ? `filter: brightness(${PICKED_DIM});` : ""}">` + bg + `<div class="nxP ${pic(icon.key, icon.url)}" style="left: 8px; top: 8px; width: 80px; height: 80px; ${bg ? "" : "background-color: #1b1f45;"} border-radius: 4px;"></div>` + piece(art.frame, 0, 0, {
+				size: [CARD, CARD],
+				fallback: art.frameFallback
+			}) + star(starKey, stars) + (art.level ? plate(art.plate, art.level, art.plateFallback, 28, -10) : "") + "</div>" + (checked ? check(52, 50) : "") + "</div>";
+		};
+		const petCard = (x, y, { icon, title, art, checked = false, attrs = "", starKey = "", stars }) => {
+			const bg = piece(art.bg, 6, 6, {
+				render: {
+					width: 84,
+					height: 84
+				},
+				cls: "nxNoHit",
+				style: `clip-path: ${OCTAGON};`
+			});
+			return `<div ${attrs} class="nxBox" title="${escapeAttr(title)}" style="left: ${x}px; top: ${y}px; width: ${CARD}px; height: ${CARD}px;"><div class="nxNoHit" style="position: absolute; inset: 0; ${checked ? `filter: brightness(${PICKED_DIM});` : ""}">` + bg + `<div class="nxP ${pic(icon.key, icon.url)}" style="left: 6px; top: 6px; width: 84px; height: 84px; ${bg ? "" : "background-color: #1b1f45;"} clip-path: ${OCTAGON};"></div>` + piece(art.frame, 0, 0, {
+				size: [CARD, CARD],
+				fallback: art.frameFallback
+			}) + star(starKey, stars) + (art.level ? plate(art.plate, art.level, art.plateFallback, 28, -10) : "") + "</div>" + (checked ? check(52, 50) : "") + "</div>";
+		};
+		const slotBase = (x, y, octagon = false) => piece(octagon ? "petEmptySlot" : "emptySlot", x, y, {
+			size: [CARD, CARD],
+			fallback: `background: ${EMPTY_SLOT_FALLBACK}; opacity: 0.4; ${octagon ? `clip-path: ${OCTAGON};` : "border-radius: 6px;"}`,
+			cls: "nxNoHit"
+		});
+		const emptySlot = (x, y, attrs = "", octagon = false) => `<div ${attrs} class="nxBox" style="left: ${x}px; top: ${y}px; width: ${CARD}px; height: ${CARD}px;">` + slotBase(0, 0, octagon) + "</div>";
+		return {
+			heroCard,
+			petCard,
+			plate,
+			star,
+			check,
+			slotBase,
+			emptySlot
+		};
+	}
+	var SQUAD_FRAMES = {
+		purple: "linear-gradient(180deg, #E151D2 0%, #DA4BD2 8%, #CC42CE 19%, #C840CB 31%, #C135CE 42%, #B82BCE 53%, #AC21CF 64%, #A418D8 75%, #9A0ED2 86%, #770AB4 100%)",
+		orange: "linear-gradient(180deg, #FDA42B 0%, #FBC170 11%, #FB9E1E 19%, #FD9E1C 28%, #FBAE3C 36%, #FFC069 44%, #DB8A09 53%, #C47602 61%, #9F5802 69%, #864203 78%, #A95403 86%, #DB8906 100%)",
+		red: "linear-gradient(180deg, #F2532E 0%, #E74F2C 11%, #E14925 19%, #D54021 36%, #C9331D 53%, #B72618 69%, #AF1E10 86%, #A41515 100%)",
+		empty: EMPTY_SLOT_FALLBACK
+	};
+	var RANKS$1 = [
+		{
+			rank: 1,
+			label: "80",
+			frame: SQUAD_FRAMES.purple,
+			plate: "linear-gradient(180deg, #d562e0, #7d1aae)",
+			dot: "#b82bce",
+			key: "NX_RANK_PURPLE",
+			gameFrame: "border_hero_purple4",
+			gamePlate: "level_purple",
+			gameBg: "bg_hero_purple"
+		},
+		{
+			rank: 3,
+			label: "100",
+			frame: SQUAD_FRAMES.orange,
+			plate: "linear-gradient(180deg, #ffc15a, #c06a05)",
+			dot: "#f0a020",
+			key: "NX_RANK_YELLOW",
+			gameFrame: "border_hero_gold3",
+			gamePlate: "level_gold",
+			gameBg: "bg_hero_orange"
+		},
+		{
+			rank: 7,
+			label: "130",
+			frame: SQUAD_FRAMES.red,
+			plate: "linear-gradient(180deg, #ff6a48, #a81a12)",
+			dot: "#d63a22",
+			key: "NX_RANK_RED",
+			gameFrame: "border_hero_red3",
+			gamePlate: "level_red",
+			gameBg: "bg_hero_red"
+		}
+	];
+	var PET_GAME_ART = {
+		frame: "border_pet_purple4",
+		bg: "bg_pet_purple"
+	};
+	function rankCardArt(r) {
+		return {
+			bg: r.gameBg,
+			frame: r.gameFrame,
+			plate: r.gamePlate,
+			level: r.label,
+			frameFallback: `border: 5px solid; border-image: ${r.frame} 1;`,
+			plateFallback: r.plate
+		};
+	}
+	var EVENT_PET_ART = {
+		bg: PET_GAME_ART.bg,
+		frame: PET_GAME_ART.frame,
+		plate: "level_purple",
+		level: "130",
+		frameFallback: `background: ${SQUAD_FRAMES.purple}; clip-path: ${OCTAGON}; opacity: 0.35;`,
+		plateFallback: RANKS$1[0].plate
+	};
+	function rankOf(fragments) {
+		const step = rankStep(fragments);
+		return RANKS$1.find((r) => r.rank === step);
+	}
+	function frameFor(fragments) {
+		return rankOf(fragments).frame;
+	}
+	function handleAsync(handler) {
+		return (...args) => {
+			handler(...args).catch((e) => console.error(e));
+		};
+	}
+	function emptyChapterSettings() {
+		return {
+			team: "",
+			mainPet: 0,
+			talismans: [],
+			minCoins: "",
+			carry: "",
+			sacrifice: "",
+			startRefreshes: "",
+			sacrificeRefreshes: "",
+			sacrificePoint: NX_DEFAULT_SACRIFICE_POINT,
+			pauseAfterBoss: false,
+			buyAnyRandomLots: false,
+			stopIfIncomplete: false,
+			keepExtraCoins: false,
+			manualKeepExtraCoins: true,
+			ascend: "",
+			carryAnyPrice: false,
+			noSacrifice: false,
+			buyPoint: "",
+			buyCount: "",
+			buyHeroes: ""
+		};
+	}
+	function chapterSettingsKey(eventId, chapterId) {
+		return `${NX_SAVE_KEYS.chapterSettings}@${Number(eventId)}/${Number(chapterId)}`;
+	}
+	function eventChapterKey(eventId) {
+		return `${NX_SAVE_KEYS.eventChapter}@${Number(eventId)}`;
+	}
+	function isTrue(value) {
+		return value === true || value === "true";
+	}
+	function text(value, fallback) {
+		if (typeof value === "string") return value;
+		return typeof value === "number" && Number.isFinite(value) ? String(value) : fallback;
+	}
+	function loadChapterSettings(eventId, chapterId) {
+		const empty = emptyChapterSettings();
+		if (!eventId || !chapterId) return empty;
+		const raw = getSaveVal(chapterSettingsKey(eventId, chapterId), null);
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
+		const saved = raw;
+		const point = Number(saved.sacrificePoint);
+		return {
+			team: text(saved.team, empty.team),
+			mainPet: Number(saved.mainPet) || 0,
+			talismans: Array.isArray(saved.talismans) ? saved.talismans.map((id) => Number(id) || 0) : empty.talismans,
+			minCoins: text(saved.minCoins, empty.minCoins),
+			carry: text(saved.carry, empty.carry),
+			sacrifice: text(saved.sacrifice, empty.sacrifice),
+			startRefreshes: text(saved.startRefreshes, empty.startRefreshes),
+			sacrificeRefreshes: text(saved.sacrificeRefreshes, empty.sacrificeRefreshes),
+			sacrificePoint: Number.isInteger(point) && point > 0 ? point : empty.sacrificePoint,
+			pauseAfterBoss: isTrue(saved.pauseAfterBoss),
+			buyAnyRandomLots: isTrue(saved.buyAnyRandomLots),
+			stopIfIncomplete: isTrue(saved.stopIfIncomplete),
+			keepExtraCoins: isTrue(saved.keepExtraCoins),
+			manualKeepExtraCoins: saved.manualKeepExtraCoins === void 0 ? empty.manualKeepExtraCoins : isTrue(saved.manualKeepExtraCoins),
+			ascend: text(saved.ascend, empty.ascend),
+			carryAnyPrice: isTrue(saved.carryAnyPrice),
+			noSacrifice: isTrue(saved.noSacrifice),
+			buyPoint: text(saved.buyPoint, empty.buyPoint),
+			buyCount: text(saved.buyCount, empty.buyCount),
+			buyHeroes: text(saved.buyHeroes, empty.buyHeroes)
+		};
+	}
+	function saveChapterSettings(eventId, chapterId, settings) {
+		if (!eventId || !chapterId) return;
+		setSaveVal(chapterSettingsKey(eventId, chapterId), {
+			...settings,
+			talismans: [...settings.talismans]
+		});
+	}
+	function updateChapterSettings(eventId, chapterId, change) {
+		const next = {
+			...loadChapterSettings(eventId, chapterId),
+			...change
+		};
+		saveChapterSettings(eventId, chapterId, next);
+		return next;
+	}
+	function savedEventChapter(eventId) {
+		if (!eventId) return 0;
+		return Number(getSaveVal(eventChapterKey(eventId), 0)) || 0;
+	}
+	function saveEventChapter(eventId, chapterId) {
+		if (eventId && chapterId) setSaveVal(eventChapterKey(eventId), Number(chapterId));
+	}
+	function presetsFilterKey(eventId) {
+		return `${NX_SAVE_KEYS.presetsFilter}@${Number(eventId)}`;
+	}
+	function savedPresetsFilter(eventId) {
+		if (!eventId) return null;
+		const value = Number(getSaveVal(presetsFilterKey(eventId), null) ?? NaN);
+		return Number.isInteger(value) && value >= 0 ? value : null;
+	}
+	function savePresetsFilter(eventId, chapter) {
+		if (eventId && Number.isInteger(chapter) && chapter >= 0) setSaveVal(presetsFilterKey(eventId), chapter);
+	}
 	var TEAM_SIZE = 5;
 	function emptyTeamMessage(size, allowEmpty, texts) {
 		return size === 0 && !allowEmpty ? texts.needOne : "";
@@ -8139,10 +8357,10 @@
 		return !needle || name.toLocaleLowerCase().includes(needle);
 	}
 	var PICKER_Z = 10050;
-	var STAGE_W$4 = 940;
-	var STAGE_H$3 = 680;
+	var STAGE_W$3 = 940;
+	var STAGE_H$2 = 680;
 	var OX = 140;
-	var MAX_SCALE$3 = 1.4;
+	var MAX_SCALE$2 = 1.4;
 	var GRID = {
 		x: 46,
 		y: 104,
@@ -8248,9 +8466,9 @@
 		const win = openGameWindow({
 			id: windowId,
 			zIndex: PICKER_Z,
-			stageW: STAGE_W$4,
-			stageH: STAGE_H$3,
-			maxScale: MAX_SCALE$3,
+			stageW: STAGE_W$3,
+			stageH: STAGE_H$2,
+			maxScale: MAX_SCALE$2,
 			library
 		});
 		const { stage, pic, piece, anim, label } = win;
@@ -8475,7 +8693,7 @@
 			const ids = rowTeam();
 			const slot = TEAM_SIZE - ids.length + Math.max(0, ids.indexOf(heroId));
 			const heroCenter = OX + ROW$1.heroX + slot * ROW$1.step + CARD / 2;
-			const px = Math.round(Math.min(Math.max(heroCenter - W / 2, 8), STAGE_W$4 - W - 8));
+			const px = Math.round(Math.min(Math.max(heroCenter - W / 2, 8), STAGE_W$3 - W - 8));
 			const py = Math.round(ROW$1.y - 18 - H);
 			let items = "";
 			fitting.forEach((petId, k) => {
@@ -10297,18 +10515,18 @@
 			noPace: modes.noPace
 		};
 	}
-	var WIN_ID$2 = "nxDialogWindow";
-	var STAGE_W$3 = 640;
+	var WIN_ID$1 = "nxDialogWindow";
+	var STAGE_W$2 = 640;
 	var FRAME_X$2 = 7;
 	var FRAME_Y$2 = 41;
-	var HEADER_W$3 = 380;
-	var C$3 = {
+	var HEADER_W$2 = 380;
+	var C$2 = {
 		title: "#ffcf84",
 		text: "#f8e8c1",
 		error: "#ff6b6b",
 		ok: "LimeGreen"
 	};
-	var CLICK_GUARD_MS$1 = 400;
+	var CLICK_GUARD_MS = 400;
 	function windowAbove(root, zIndex) {
 		return [...document.body.children].some((el) => el !== root && !el.classList.contains("nxHidden") && el.querySelector(":scope > div > .nxStage") !== null && Number(getComputedStyle(el).zIndex || 0) > zIndex);
 	}
@@ -10321,15 +10539,15 @@
 		const replyY = buttonsY - 30;
 		const bodyTop = 81;
 		const win = openGameWindow({
-			id: WIN_ID$2,
+			id: WIN_ID$1,
 			zIndex,
-			stageW: STAGE_W$3,
+			stageW: STAGE_W$2,
 			stageH,
 			maxScale: 1,
 			library: options.library
 		});
 		const { piece, label } = win;
-		const headerX = 320 - HEADER_W$3 / 2;
+		const headerX = 320 - HEADER_W$2 / 2;
 		const single = !options.cancelText;
 		win.render(piece("PopupBG_12_12_12_12", 20, 55, {
 			render: {
@@ -10347,24 +10565,24 @@
 			fallback: "border: 3px solid #ce9767; border-radius: 12px;",
 			cls: "nxNoHit"
 		}) + piece("header_178_178_2", headerX, 14, {
-			render: { width: HEADER_W$3 },
-			size: [HEADER_W$3, 56],
+			render: { width: HEADER_W$2 },
+			size: [HEADER_W$2, 56],
 			fallback: "background: linear-gradient(180deg, #8a5a2a, #4a2a10); border-radius: 10px;",
 			cls: "nxNoHit"
-		}) + label(options.title, 180, 14, 280, 56, 22, C$3.title) + piece("closeButton_32", 590, 26, {
+		}) + label(options.title, 180, 14, 280, 56, 22, C$2.title) + piece("closeButton_32", 590, 26, {
 			size: [46, 46],
 			fallback: "background: #8a1c12; border: 2px solid #ce9767; border-radius: 50%; color: #fff; font: 700 20px/42px sans-serif; text-align: center;",
 			inner: "✕",
 			attrs: "data-cancel=\"1\"",
 			cls: "nxBox"
-		}) + `<div class="nxList" data-slot="body" style="left: 43px; top: ${bodyTop}px; width: 554px; height: ${replyY - bodyTop - 6}px; font: 15px/1.45 sans-serif; color: ${C$3.text}; user-select: text; text-align: left;">${options.html}</div><div data-slot="reply" style="position: absolute; left: 43px; top: ${replyY}px; width: 554px; height: 24px; font: 600 14px/24px sans-serif; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div>` + (single ? mediumButton(win, "green", STAGE_W$3 / 2 - 70, buttonsY, options.okText, "data-ok=\"1\"") : mediumButton(win, "green", STAGE_W$3 / 2 - 150, buttonsY, options.okText, "data-ok=\"1\"") + mediumButton(win, "boring", 330, buttonsY, options.cancelText, "data-cancel=\"1\"")));
+		}) + `<div class="nxList" data-slot="body" style="left: 43px; top: ${bodyTop}px; width: 554px; height: ${replyY - bodyTop - 6}px; font: 15px/1.45 sans-serif; color: ${C$2.text}; user-select: text; text-align: left;">${options.html}</div><div data-slot="reply" style="position: absolute; left: 43px; top: ${replyY}px; width: 554px; height: 24px; font: 600 14px/24px sans-serif; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"></div>` + (single ? mediumButton(win, "green", STAGE_W$2 / 2 - 70, buttonsY, options.okText, "data-ok=\"1\"") : mediumButton(win, "green", STAGE_W$2 / 2 - 150, buttonsY, options.okText, "data-ok=\"1\"") + mediumButton(win, "boring", 330, buttonsY, options.cancelText, "data-cancel=\"1\"")));
 		win.paintTexts();
 		const body = win.stage.querySelector("[data-slot=\"body\"]");
 		const replyBox = win.stage.querySelector("[data-slot=\"reply\"]");
 		const reply = (message, tone = "error") => {
 			replyBox.textContent = message;
 			replyBox.title = message;
-			replyBox.style.color = tone === "ok" ? C$3.ok : C$3.error;
+			replyBox.style.color = tone === "ok" ? C$2.ok : C$2.error;
 		};
 		return await new Promise((resolve) => {
 			let done = false;
@@ -10387,7 +10605,7 @@
 			window.addEventListener("keyup", onKey, true);
 			const openedAt = performance.now();
 			win.root.addEventListener("click", (event) => {
-				if (event.detail > 1 || performance.now() - openedAt < CLICK_GUARD_MS$1) return;
+				if (event.detail > 1 || performance.now() - openedAt < CLICK_GUARD_MS) return;
 				const at = (selector) => event.target.closest(selector);
 				if (at("[data-cancel]")) {
 					answer(false);
@@ -10734,92 +10952,6 @@
 			height: 300
 		});
 	}
-	var WIN_ID$1 = "nxConfirmWindow";
-	var Z$1 = 10060;
-	var STAGE_W$2 = 640;
-	var STAGE_H$2 = 360;
-	var MAX_SCALE$2 = 1;
-	var FRAME = {
-		x: 7,
-		y: 41,
-		w: 626,
-		h: 312
-	};
-	var HEADER_W$2 = 360;
-	var C$2 = {
-		title: "#ffcf84",
-		text: "#f8e8c1"
-	};
-	var CLICK_GUARD_MS = 400;
-	async function confirmWindow(options) {
-		const win = openGameWindow({
-			id: WIN_ID$1,
-			zIndex: Z$1,
-			stageW: STAGE_W$2,
-			stageH: STAGE_H$2,
-			maxScale: MAX_SCALE$2,
-			library: options.library
-		});
-		const { piece, label } = win;
-		const headerX = FRAME.x + FRAME.w / 2 - HEADER_W$2 / 2;
-		const buttonsY = FRAME.y + FRAME.h - 72;
-		win.render(piece("PopupBG_12_12_12_12", FRAME.x + 13, FRAME.y + 14, {
-			render: {
-				width: FRAME.w - 26,
-				height: FRAME.h - 22
-			},
-			size: [FRAME.w - 26, FRAME.h - 22],
-			fallback: "background: #190e08; border-radius: 10px;"
-		}) + piece("mainframeSep_64_64_2_2", FRAME.x, FRAME.y, {
-			render: {
-				width: FRAME.w,
-				height: FRAME.h
-			},
-			size: [FRAME.w, FRAME.h],
-			fallback: "border: 3px solid #ce9767; border-radius: 12px;",
-			cls: "nxNoHit"
-		}) + piece("header_178_178_2", headerX, 14, {
-			render: { width: HEADER_W$2 },
-			size: [HEADER_W$2, 56],
-			fallback: "background: linear-gradient(180deg, #8a5a2a, #4a2a10); border-radius: 10px;",
-			cls: "nxNoHit"
-		}) + label(options.title, headerX + 50, 14, 260, 56, 22, C$2.title) + piece("closeButton_32", FRAME.x + FRAME.w - 43, 26, {
-			size: [46, 46],
-			fallback: "background: #8a1c12; border: 2px solid #ce9767; border-radius: 50%; color: #fff; font: 700 20px/42px sans-serif; text-align: center;",
-			inner: "✕",
-			attrs: "data-cancel=\"1\"",
-			cls: "nxBox"
-		}) + `<div data-slot="text" style="position: absolute; left: ${FRAME.x + 40}px; top: ${FRAME.y + 44}px; width: ${FRAME.w - 80}px; height: ${buttonsY - FRAME.y - 56}px; display: flex; align-items: center; justify-content: center; text-align: center; font: 16px/1.45 sans-serif; color: ${C$2.text}; user-select: text;"><div>${options.text}</div></div>` + mediumButton(win, "green", STAGE_W$2 / 2 - 150, buttonsY, options.okText, "data-ok=\"1\"") + mediumButton(win, "boring", 330, buttonsY, options.cancelText, "data-cancel=\"1\""));
-		win.paintTexts();
-		return await new Promise((resolve) => {
-			let done = false;
-			const answer = (value) => {
-				if (done) return;
-				done = true;
-				window.removeEventListener("keydown", onKey, true);
-				window.removeEventListener("keyup", onKey, true);
-				win.close();
-				resolve(value);
-			};
-			const onKey = (event) => {
-				if (event.key !== "Escape") return;
-				event.stopPropagation();
-				event.preventDefault();
-				if (event.type === "keyup") answer(false);
-			};
-			window.addEventListener("keydown", onKey, true);
-			window.addEventListener("keyup", onKey, true);
-			const openedAt = performance.now();
-			win.root.addEventListener("click", (event) => {
-				if (event.detail > 1 || performance.now() - openedAt < CLICK_GUARD_MS) return;
-				const at = (selector) => event.target.closest(selector);
-				if (at("[data-ok]")) answer(true);
-				else if (at("[data-cancel]")) answer(false);
-			});
-			win.onClose(() => answer(false));
-		});
-	}
-	var confirmDialog = { run: confirmWindow };
 	var GUI_FILES = [PET_HEAD_FILE, "emblem_icons"];
 	var SIZE = 36;
 	var TALISMAN = 30;
@@ -10965,12 +11097,15 @@
 		return editButtonHtml("nxPresetsBack", "", I18N("NX_PRESETS_BACK")).replace("id=\"nxPresetsBack\"", "id=\"nxPresetsBack\" data-escape=\"back\"");
 	}
 	async function openPresetsView({ root, form, buff, setButtonsVisible, setWide = () => {}, onGo, keepExtraCoins = false, onKeepExtraCoins = () => {}, chapterNumber = 0, chapterCount = 0, chapterLocked = () => null, eventId = currentEventId(), client = new PresetsClient(), onEditBuild, initialChapter }) {
+		const remembered = savedPresetsFilter(eventId);
+		let shown = initialChapter ?? (remembered !== null && (remembered === 0 || !(chapterCount > 0) || remembered <= chapterCount) ? remembered : chapterNumber > 0 ? chapterNumber : 0);
+		if (initialChapter !== void 0) savePresetsFilter(eventId, shown);
 		root.querySelector("#nxPresetsView")?.remove();
 		const view = document.createElement("div");
 		view.id = "nxPresetsView";
 		view.className = "PopUp_text";
 		view.setAttribute("style", "text-align: left; font-size: 16px;");
-		view.innerHTML = `<div data-part="links">${presetsLinksHtml(I18N, true)}</div><div data-part="top" style="display: none;">${headerHtml(buff, chapterNumber)}<div data-part="chapters"></div>${keepCoinsHtml(keepExtraCoins)}</div><div data-part="own" style="display: none;"></div><div data-part="shared" style="display: none;"><div style="font-size: 18px; color: #ffcf84; margin-top: 16px;">${I18N("NX_MY_SERVER_TITLE")}</div><div data-part="list" style="margin-top: 6px;"></div></div><div data-part="error" style="color: #ff6b6b; margin-top: 10px; min-height: 1px;"></div><div style="display: flex; align-items: center; gap: 10px; margin-top: 12px;">` + REFRESH_BUTTON.replace("role=\"button\"", `role="button" title="${escapeAttr(I18N("NX_PRESETS_REFRESH"))}"`) + "<span data-part=\"refresh-note\" style=\"font-size: 13px; opacity: 0.8;\"></span>" + presetsBackHtml() + "</div>";
+		view.innerHTML = `<div data-part="links">${presetsLinksHtml(I18N, true)}</div><div data-part="top" style="display: none;">${headerHtml(buff, shown)}<div data-part="chapters"></div>${keepCoinsHtml(keepExtraCoins)}</div><div data-part="own" style="display: none;"></div><div data-part="shared" style="display: none;"><div style="font-size: 18px; color: #ffcf84; margin-top: 16px;">${I18N("NX_MY_SERVER_TITLE")}</div><div data-part="list" style="margin-top: 6px;"></div></div><div data-part="error" style="color: #ff6b6b; margin-top: 10px; min-height: 1px;"></div><div style="display: flex; align-items: center; gap: 10px; margin-top: 12px;">` + REFRESH_BUTTON.replace("role=\"button\"", `role="button" title="${escapeAttr(I18N("NX_PRESETS_REFRESH"))}"`) + "<span data-part=\"refresh-note\" style=\"font-size: 13px; opacity: 0.8;\"></span>" + presetsBackHtml() + "</div>";
 		form.style.display = "none";
 		setButtonsVisible(false);
 		setWide(true);
@@ -10992,7 +11127,6 @@
 		const chaptersPart = view.querySelector("[data-part=\"chapters\"]");
 		const chapterTitle = view.querySelector("[data-part=\"chapter\"]");
 		const sharedPart = view.querySelector("[data-part=\"shared\"]");
-		let shown = initialChapter ?? (chapterNumber > 0 ? chapterNumber : 0);
 		let drawn = null;
 		chaptersPart?.addEventListener("change", (event) => {
 			const input = event.target;
@@ -11005,6 +11139,7 @@
 				if (other !== input) other.checked = false;
 			});
 			shown = Number(input.dataset.value) || 0;
+			savePresetsFilter(eventId, shown);
 			if (chapterTitle) chapterTitle.innerHTML = chapterTitleHtml(shown);
 			if (error) error.innerHTML = "";
 			drawTable();
@@ -11431,7 +11566,7 @@
 		return [...document.body.children].some((el) => el !== own && !el.classList.contains("nxHidden") && el.querySelector(":scope > div > .nxStage") !== null);
 	}
 	var setupDialog = { run: runSetupDialog };
-	var changelog_default = JSON.parse("[{\"version\":\"1.52-beta\",\"date\":\"2026-11-28\",\"ru\":[\"Свои готовые сборки. Кнопка «Сохранить как сборку» рядом с «Готовыми сборками» в окне настройки сохраняет текущую настройку: глава — отмеченная, усиление — ваше, монеты — минимум из окна; урон можно указать по желанию. Сборки хранятся только в этом браузере, никуда не отправляются и переживают смену события.\",\"В окне готовых сборок — раздел «Мои сборки». У каждой своей: правка, дубль, «Поделиться», удаление и «Поехали».\",\"Правка своей сборки — прямо в окне настройки: меняете состав, настройки, главу, усиление и урон и жмёте «Сохранить» — сборка сохраняется, и вы снова в списке сборок. «Отмена» возвращает в список без изменений. Ваши настройки глав правка не трогает.\",\"Под минимумом монет — запас: сколько монет будет к финалу минус цена пачки и монеты сборки, — видно, реально ли её собрать.\",\"Новый блок «Дополнительная стратегия»: докупка героев перед атакой нужной точки — сколько и кого, с рангами. Указанных героев прогон берёт первыми и только со скидкой и дальше докупает их до ранга, остальные слоты — по обычной схеме. Работает и для ручной настройки, и для своих сборок.\",\"«Поделиться» даёт код сборки. Код вставляется кнопкой «Добавить по коду»; «Экспорт всех» — один код со всеми своими сборками. Повтор своей сборки не добавляется: «Такая сборка уже есть».\",\"В окне готовых сборок сверху — где посмотреть сборки и много полезного по игре: Telegram, YouTube, сайты. Общие сборки с сервера появляются ниже, когда они есть для идущего события.\",\"Если сервер игры перестаёт отвечать, дополнение дольше ждёт и повторяет запросы, а окно сбоя пишет, что пришло на самом деле, и советует перезагрузить страницу (F5) — например, когда игра закрыла сессию из-за долгой активности.\"],\"en\":[\"Your own ready-made builds. «Save as build» next to «Ready-made builds» in the setup window saves the current setup: the chosen chapter, your buff, the window minimum as coins; damage is optional. Builds are kept only in this browser, never sent anywhere and survive an event change.\",\"The ready-made builds window has a «My builds» section. Each of yours has edit, duplicate, share, delete and «Let's go».\",\"You edit your build right in the setup window: change the team, settings, chapter, buff and damage and press «Save» — the build is saved and you are back in the builds list. «Cancel» goes back to the list without changes. Editing does not touch your chapter settings.\",\"Under the coin minimum there is the reserve: coins by the final minus the team price and the build coins, so you see whether the build is realistic.\",\"New «Additional strategy» block: buying heroes before the attack of a chosen point — how many and whom, with ranks. The script buys the heroes you list first and only at a discount and then tops them up to the rank; the other slots follow the usual scheme. Works both for manual setup and for your own builds.\",\"«Share» gives a build code. Add a code with «Add by code»; «Export all» makes one code with all your builds. A repeat of your own build is not added: «This build is already there».\",\"The ready-made builds window starts with where to find builds and lots of useful game info: Telegram, YouTube, websites. Shared builds from the server show up below when there are any for the current event.\",\"If the game server stops answering, the add-on waits longer and repeats requests, and the failure window shows what actually came back and suggests reloading the page (F5) — for example, when the game closed the session after being active too long.\"]},{\"version\":\"1.51-beta\",\"date\":\"2026-11-25\",\"ru\":[\"Новый блок «На свой риск» внизу окна настройки: две галки, общие для всех глав, для ручной настройки и для готовых сборок. Включить их можно только через окно подтверждения, снять — сразу.\",\"«Продавать все лишние части героев в каждой лавке»: у героя остаётся ровно столько частей, сколько нужно по сборке, остальное продаётся сразу — со старта главы и после каждой покупки, даже если ранг героя падает. В самой игре так продать нельзя. Героев, которых прогон возвысит, галка не трогает.\",\"«Убрать все задержки, имитирующие действие реального игрока»: прогон идёт без пауз в лавке, перед боем и после, без паузы пропуска боя и без пауз между заходами. Ожидание главного босса и паузы после сбоев сервера остаются.\",\"Перебор героев для проигрыша: если герой для проигрыша выиграл точку, следующий заход проигрывает следующим по слабости героем. Выиграли все — проигрыш переходит на следующую точку, до последней точки проигрыша в главе. Если и там не проиграл никто, прогон сбрасывает главу и останавливается с окном «стратегия не работает» вместо многочасового кружения. Так же и при указанном герое для проигрыша.\",\"Исправлены мелкие ошибки интерфейса и неточности в описаниях.\"],\"en\":[\"New \\\"At your own risk\\\" block at the bottom of the setup window: two checkboxes shared by all chapters, by manual setup and by ready-made builds. They can be turned on only through a confirmation window; turning them off is instant.\",\"\\\"Sell all extra hero parts in every shop\\\": a hero keeps exactly as many parts as the build needs, the rest is sold at once — at the chapter start and after every purchase, even if the hero's rank drops. The game itself can't sell that way. Heroes the script will ascend are left alone.\",\"\\\"Remove all delays that imitate a real player\\\": the script runs with no pauses in the stall, before and after battles, no battle-skip pause and no pauses between runs. The main boss wait and the pauses after server errors stay.\",\"Throw rotation: if the throwing hero wins the point, the next run throws with the next weakest hero. Once all of them have won, throwing moves to the next point, up to the chapter's last throw point. If nobody loses there either, the script resets the chapter and stops with a \\\"strategy does not work\\\" window instead of spinning for hours. The same applies when a throwing hero is set.\",\"Fixed minor interface bugs and inaccuracies in descriptions.\"]},{\"version\":\"1.50-beta\",\"date\":\"2026-11-22\",\"ru\":[\"Докупка перед атакой больше не ограничена скидками. Порядок: часть проходного, если поднимет его ранг; проходной, которого нет на руках; новый герой со скидкой; закреплённый лот по любой цене; сильнейший новый герой по полной цене; случайная карта — последней.\",\"Лот берётся только ради героя, которого нет на руках: часть уже имеющегося героя лишнего бойца в бой не добавит.\",\"Слоты в бою сначала получают проходные, герои сборки и герой для проигрыша. Лишние герои сверх слотов не воюют и продаются в ближайшей лавке, самый слабый первым. Героев сборки прогон не продаёт: купил четвёртым героя сборки — идёт вчетвером.\",\"Журнал вместо «докупить не на что» пишет точнее: «в лавке нет подходящего героя» или «на героя не хватает монет».\"],\"en\":[\"Buying before an attack is no longer limited to discounts. Order: a carry hero's part if it raises the rank; a carry hero not on hand; a new hero at a discount; a pinned lot at any price; the strongest new hero at full price; a random card last.\",\"A lot is bought only for a hero who is not on hand: a part of a hero you already have adds no extra fighter.\",\"Battle slots go first to carry heroes, build heroes and the throwing hero. Extra heroes beyond the slots don't fight and are sold at the next stall, weakest first. Build heroes are never sold: if the fourth hero bought is from the build, the script fights with four.\",\"The run log says more precisely what went wrong instead of \\\"nothing to buy\\\": \\\"no suitable hero in the stall\\\" or \\\"not enough coins for a hero\\\".\"]},{\"version\":\"1.49-beta\",\"date\":\"2026-11-22\",\"ru\":[\"Герой, докупленный перед атакой, теперь действительно идёт в бой: с точки докупки и до конца главы мест в бою больше на число докупленных. В 1.48 купленный мог остаться в запасе, и точку били вдвоём.\",\"Пустой ответ сервера на конец боя больше не останавливает прогон: через несколько секунд он проверяет состояние главы и, если точка засчитана, идёт дальше, иначе начинает заход заново. Конец боя второй раз не отправляется.\"],\"en\":[\"A hero bought before an attack now really goes into battle: from the buying point to the end of the chapter there are as many extra battle slots as heroes bought. In 1.48 the bought hero could stay in reserve, and the point was fought by two heroes.\",\"An empty server answer to a battle end no longer stops the script: a few seconds later it checks the chapter state and goes on if the point was counted, otherwise it starts the run again. The battle end is never sent twice.\"]},{\"version\":\"1.48-beta\",\"date\":\"2026-11-22\",\"ru\":[\"Окно готовых сборок: над списком выбор главы — «Все» или I…VI, при открытии отмечена глава из окна настройки. На время сборок окно шире, таблица и «Поехали» больше не обрезаются. Строка про автора сборки в шапке убрана.\",\"«Поехали» запускает прогон в той главе, под которую сделана сборка. Не хватает Амулета на эту главу — кнопка серая, подсказка говорит, какой уровень нужен.\",\"Стратегия прогона теперь зависит только от главы, а не от усиления: сборки главы I при любом усилении больше не говорят «стратегии прогона нет».\",\"Стратегия сборки может просить докупку перед атакой на нужной точке: часть проходного, если поднимет ранг; проходной не на руках; любой герой со скидкой.\",\"Окно выбора героев: заголовок больше не наезжает на поле поиска, набранный текст выглядит как в игре.\",\"В окне сбоя первой строкой «Подробнее» — версии дополнения и помощника. Пустой ответ сервера при начале боя — заход заново вместо остановки прогона.\"],\"en\":[\"Ready-made builds window: a chapter choice above the list — \\\"All\\\" or I…VI, with the setup window's chapter marked on opening. The window is wider while builds are shown, so the table and \\\"Let's go\\\" are no longer cut off. The line about the build author in the header is gone.\",\"\\\"Let's go\\\" starts the script in the chapter the build was made for. If your Amulet is too low for that chapter, the button is grey and its hint says which level is needed.\",\"The run strategy now depends only on the chapter, not on the buff: chapter I builds no longer say \\\"no run strategy\\\" at any buff.\",\"A build's strategy can ask to buy heroes before an attack at a given point: a carry hero's part if it raises the rank; a carry hero not on hand; any hero at a discount.\",\"Hero selection window: the title no longer overlaps the search field, and the typed text looks like in the game.\",\"The failure window's \\\"Details\\\" now start with the add-on and helper versions. An empty server answer at a battle start restarts the run instead of stopping the script.\"]},{\"version\":\"1.47-beta\",\"date\":\"2026-11-21\",\"ru\":[\"Внутренняя переработка: расчёт боя ищет нужные поля в клиенте игры по одной общей карте и стал устойчивее к новым сборкам клиента. Для игрока ничего не меняется.\"],\"en\":[\"Internal rework: the battle calculation finds the game client fields through one shared map and copes better with new client builds. Nothing changes for players.\"]},{\"version\":\"1.46-beta\",\"date\":\"2026-11-20\",\"ru\":[\"Поддержка Приключения 23–30 ноября после его переделки игрой: 6 глав, две эмблемы — перед боями 2 и 8, новая лавка события, со старта в каждой главе К'арх и Водрин по 3 части, множители урона по Архидемону ×1…×1,9.\",\"Глава VI, где после главного босса два Архидемона, в окне показывается правильно: 8 точек и все точки проигрыша.\",\"Бирну к точке 1 в этом событии взять нельзя — её нет в новой лавке; Марту можно.\"],\"en\":[\"Support for the November 23–30 Adventure after the game reworked it: 6 chapters, two emblems — before battles 2 and 8, a new event stall, K'arkh and Wodryn with 3 parts each at the start of every chapter, Archdemon damage multipliers ×1…×1.9.\",\"Chapter VI, which has two Archdemons after the main boss, now shows correctly in the window: 8 points and all throw points.\",\"Birna can't be taken to point 1 in this event — she is not in the new stall; Martha can.\"]},{\"version\":\"1.45-beta\",\"date\":\"2026-11-20\",\"ru\":[\"Если сервер включит пересев боя (новое зерно на ультах), заранее посчитанный бой он не примет. На таком бою прогон останавливается с понятной причиной и не отправляет конец боя — бой нужно закончить в игре вручную. Пока сервер так не делает, для игрока ничего не меняется.\"],\"en\":[\"If the server turns on battle reseeding (a new seed on ultimates), it will not accept a battle computed in advance. On such a battle the script stops with a clear reason and does not send the battle end — finish that battle in the game by hand. Until the server does this, nothing changes for players.\"]},{\"version\":\"1.44-beta\",\"date\":\"2026-11-20\",\"ru\":[\"Расчёт боя снова работает на сборке клиента игры от 20 ноября: игра сдвинула внутреннее поле, и расчёт падал с ошибкой «нет сигнала конца боя». Теперь нужные поля ищутся по их смыслу, а не по номеру.\",\"Английские тексты приведены к английской игре: ранги Violet, Orange, Red; части героев — fragments, как в лавке; buff вместо boost; смена эмблем — Emblem refresh.\"],\"en\":[\"The battle calculation works again on the November 20 game client build: the game moved an internal field and the calculation failed with \\\"no battle end signal\\\". The needed fields are now found by what they do, not by their position.\",\"English texts now match the English game: ranks Violet, Orange, Red; hero parts are fragments, as in the stall; buff instead of boost; emblem change is Emblem refresh.\"]},{\"version\":\"1.43-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Окна выбора проходных, героев для проигрыша и «Кого возвысить» снова сохраняют пустой список: проходных скрипт подберёт сам, проигрывает самый слабый на руках, возвышается основной состав. Окно целевого состава по-прежнему просит хотя бы одного героя.\"],\"en\":[\"The carry heroes, throwing heroes and \\\"Whom to ascend\\\" windows can save an empty list again: the script picks carry heroes itself, the weakest hero on hand throws, and the main team is ascended. The target team window still needs at least one hero.\"]},{\"version\":\"1.42-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Короткие подсказки в окне настройки. У проходных: «До выбранного ранга докупаются по ходу главы. Не указаны — скрипт подберёт их сам». У героев для проигрыша: «Проигрывает один, самый слабый из них. Не указаны — скрипт выберет сам».\"],\"en\":[\"Short hints in the setup window. Carry heroes: \\\"Topped up to the chosen rank along the chapter. Not set — the script picks them itself\\\". Throwing: \\\"One of them throws, the weakest on hand. Not set — the script picks one itself\\\".\"]},{\"version\":\"1.41-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Проходных можно не указывать: скрипт берёт героев с рук и каждые 5 заходов, где не хватило сил, добавляет в бой ещё одного, до пяти.\",\"Кнопка в меню помощника теперь «ArchRank» с картинкой; имена героев в журнале без номеров; Escape в окне сборок — «Назад».\"],\"en\":[\"Carry heroes are now optional: the script uses heroes at hand and adds one more to battle every 5 runs where the team was too weak, up to five.\",\"The helper menu button is now \\\"ArchRank\\\" with a picture; hero names in the run log have no numbers; Escape in ready-made builds goes Back.\"]},{\"version\":\"1.40-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Внутренняя ошибка сервера игры (E_Internal) больше не останавливает прогон: запрос повторяется или заход начинается заново.\",\"Переводчик Chrome больше не портит номера глав; исправлены пустые портреты в окне выбора героев.\"],\"en\":[\"The game server's internal error (E_Internal) no longer stops the script: the request is retried or the run restarts.\",\"Chrome's translator no longer mangles chapter numbers; fixed empty portraits in the hero selection window.\"]},{\"version\":\"1.39-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Не все проходные обязательны: в бой идут те, кого удалось взять, недостающих скрипт докупает по ходу главы.\",\"Новые галки: «Покупать проходных за любую цену» (без неё — только со скидкой) и «Не проигрывать точку».\"],\"en\":[\"Not all carry heroes are required: the script attacks with those it got and buys the missing ones later in the chapter.\",\"New options: \\\"Buy carry heroes at any price\\\" (otherwise only at a discount) and \\\"Do not throw on purpose\\\".\"]},{\"version\":\"1.38-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Готовые сборки могут задавать «старт»: на точке 1 скрипт докупает героев со скидкой, чтобы в бой шли до пяти.\",\"По ходу главы докупаются герои основной пачки со скидкой, самый слабый лишний герой продаётся.\"],\"en\":[\"Ready-made builds can set a \\\"start\\\": at point 1 the script buys discounted heroes so that up to five go into battle.\",\"During the chapter, discounted main-team heroes are bought and the weakest extra hero is sold.\"]},{\"version\":\"1.37-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Русские тексты сверены с игрой: «случайные фрагменты», «Оранжевый, 100», «Обновление эмблем», «фрагменты героев», «лоты».\"],\"en\":[\"Russian texts now use the game's own terms (random fragments, rank names, emblem refresh, lots).\"]},{\"version\":\"1.36-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Галка «Оставлять лишние монеты» появилась и в ручной настройке, своя у каждой главы, по умолчанию включена.\",\"Если её снять, лишние монеты после сбора пака тратятся на обновления лавки до заданного минимума.\"],\"en\":[\"The \\\"Keep extra coins\\\" option is now in manual setup too, separate for each chapter and on by default.\",\"With it off, extra coins after the team is complete are spent on stall refreshes down to the set minimum.\"]},{\"version\":\"1.35-beta\",\"date\":\"2026-11-18\",\"ru\":[\"В шапке журнала видна цель по монетам (например, «→ 860–863»), если монеты заданы в настройке или в сборке.\"],\"en\":[\"The run log header shows the coin target (e.g. \\\"→ 860–863\\\") when coins are set in the setup or in the build.\"]},{\"version\":\"1.34-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Иконки эмблем в окне готовых сборок и в окне настройки больше не наезжают друг на друга.\"],\"en\":[\"Emblem icons in the ready-made builds and setup windows no longer overlap.\"]},{\"version\":\"1.33-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Журнал: проходные всегда в своей группе колонки прогресса и не тускнеют от закрепов.\",\"Окно сборок: столбец «Глава» (I–VI или «любая»), усиление 0 показывается как «0».\"],\"en\":[\"Run log: carry heroes always stay in their own group in the progress column and no longer dim because of pins.\",\"Ready-made builds window: a \\\"Chapter\\\" column (I–VI or \\\"any\\\"); buff 0 is shown as \\\"0\\\".\"]},{\"version\":\"1.32-beta\",\"date\":\"2026-11-18\",\"ru\":[\"В начале главы под капитал ненужные фрагменты стартовых героев продаются сразу, до первой покупки на точке 1.\"],\"en\":[\"At the start of a chapter played for capital, unneeded fragments of starting heroes are sold before the first purchase at point 1.\"]},{\"version\":\"1.31-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Окно настройки шире, каждая глава в одну строку с множителем урона по Архидемону.\",\"Главы, закрытые по Амулету, неактивны и показывают уровень Амулета красным (например, «Амулет 1/5»).\"],\"en\":[\"The setup window is wider; each chapter fits on one line with its Archdemon damage multiplier.\",\"Chapters locked by Amulet are greyed out and show the Amulet level in red (e.g. \\\"Amulet 1/5\\\").\"]},{\"version\":\"1.30-beta\",\"date\":\"2026-11-16\",\"ru\":[\"Подбор победы на точке: выключен режим, не давший ни одной победы; все расчёты идут на способ, который выигрывает.\"],\"en\":[\"Win search at a point: the mode that gave no wins is turned off; all attempts now go to the method that does win.\"]},{\"version\":\"1.29-beta\",\"date\":\"2026-11-16\",\"ru\":[\"Подбор победы на точке сначала пробует способ «Улучшить» помощника: короткие бои Приключения больше не проигрываются заход за заходом.\"],\"en\":[\"Win search at a point first tries the helper's \\\"Improve\\\" method: short Adventure battles are no longer lost run after run.\"]},{\"version\":\"1.28-beta\",\"date\":\"2026-11-14\",\"ru\":[\"Если нужной эмблемы нет, скрипт использует бесплатные перебросы эмблем главы, а не сбрасывает главу.\"],\"en\":[\"If the needed emblem is not offered, the script uses the chapter's free emblem rerolls instead of resetting the chapter.\"]},{\"version\":\"1.27-beta\",\"date\":\"2026-11-14\",\"ru\":[\"Эмблема возвышения: скрипт возвышает полностью собранных героев перед Архидемоном (30 монет, +20% ко всем характеристикам).\",\"В окне настройки — блок «Кого возвысить», в стратегии готовой сборки — список героев для возвышения.\"],\"en\":[\"Emblem of Ascension: the script ascends fully collected heroes before the Archdemon (30 coins, +20% to all stats).\",\"The setup window has a \\\"Who to ascend\\\" block; ready-made build strategies can list heroes to ascend.\"]},{\"version\":\"1.26-beta\",\"date\":\"2026-11-11\",\"ru\":[\"Готовые сборки привязаны к событию: окно показывает сборки идущего события и сборки без события.\",\"Сборка под капитал без стратегии для главы и усиления больше не запускается — «Поехали» объясняет почему.\"],\"en\":[\"Ready-made builds are tied to an event: the window shows builds for the current event and builds with no event.\",\"A capital build with no strategy for the chapter and buff no longer starts; \\\"Let's go\\\" explains why.\"]},{\"version\":\"1.25-beta\",\"date\":\"2026-11-06\",\"ru\":[\"Готовые сборки по главам: окно показывает сборки выбранной главы и сборки без главы.\",\"Стратегия сборки может задавать случайные фрагменты на точке 1, запас обновлений лавки и обновления ради героя для проигрыша.\"],\"en\":[\"Ready-made builds by chapter: the window shows builds for the selected chapter and builds with no chapter.\",\"A build strategy can set random fragments at point 1, a stall refresh reserve and refreshes to find the throwing hero.\"]},{\"version\":\"1.24-beta\",\"date\":\"2026-11-06\",\"ru\":[\"Настройки окна сохраняются отдельно для каждой главы и только в рамках события; новое событие начинается с пустых.\",\"Окно открывается на главе, выбранной в этом событии раньше; любое изменение сохраняется сразу.\"],\"en\":[\"Setup window settings are saved per chapter and per event; a new event starts with empty settings.\",\"The window opens on the chapter chosen earlier in this event; every change is saved immediately.\"]},{\"version\":\"1.23-beta\",\"date\":\"2026-11-06\",\"ru\":[\"Поддержка Приключений, где Архидемон снова в конце каждой главы: 8 точек, 8-я — главный босс, затем Архидемон.\",\"В окне у глав — множитель урона по Архидемону; проигрывать можно на любой обычной точке главы.\"],\"en\":[\"Support for Adventures with the Archdemon at the end of every chapter again: 8 points, the 8th is the main boss, then the Archdemon.\",\"The window shows each chapter's Archdemon damage multiplier; you can throw at any regular point of the chapter.\"]},{\"version\":\"1.22-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Полоса прокрутки в окне настройки и окне выбора героев и поле поиска героев — как в игре.\"],\"en\":[\"The scrollbar in the setup and hero selection windows and the hero search field now look like the game's.\"]},{\"version\":\"1.21-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Скрытый режим разработки для просмотра окна настройки без идущего события; для игрока без изменений.\"],\"en\":[\"Hidden developer mode to view the setup window without a running event; nothing changes for players.\"]},{\"version\":\"1.20-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Окно настройки ArchRank — в рамке игры, с кнопками «Начать» и «Отмена» и номером версии в шапке.\",\"Окна помощника больше не закрывают окно настройки; крестик и Escape работают как «Отмена».\"],\"en\":[\"The ArchRank setup window now uses the game's frame, with Start and Cancel buttons and the version number in the header.\",\"Helper windows no longer close the setup window; the close button and Escape act as Cancel.\"]},{\"version\":\"1.19-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Окно перед Архидемоном в английской игре теперь полностью по-английски.\",\"Подбор сборки эмуляцией боёв (ArchRank auto) вынесен в отдельный скрипт; пока не выпущен.\"],\"en\":[\"The window before the Archdemon is now fully in English in the English game.\",\"Build search by battle simulation (ArchRank auto) moved to a separate script; not released yet.\"]},{\"version\":\"1.18-beta\",\"date\":\"2026-11-02\",\"ru\":[\"Готовые сборки несут стратегию прогона: проходные, кем и на какой точке проигрывать — для своего диапазона усиления.\",\"Бой рассчитывается самим скриптом на движке игры; подбор победы на точке переписан.\"],\"en\":[\"Ready-made builds carry a run strategy: carry heroes, who throws and at which point, for their buff range.\",\"Battles are calculated by the script itself on the game engine; the win search at a point was rewritten.\"]},{\"version\":\"1.17-beta\",\"date\":\"2026-11-01\",\"ru\":[\"Без заданного минимума монет финальная закупка продаёт все лишние части героев; монеты в шапке журнала меняются сразу после покупки.\",\"У закрепа в журнале — цена и причина снятия; новая версия проверяется раз в час, готовые сборки обновляются каждые 15 минут.\"],\"en\":[\"Without a set coin minimum, the final purchase sells all surplus hero parts; coins in the run log header update right after each purchase.\",\"Pin lines show the price and why a pin was removed; update check once an hour, ready-made builds refresh every 15 minutes.\"]},{\"version\":\"1.16-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Новая версия замечается за 5 минут, а «Обновить» появляется, когда обновление уже можно установить с Greasy Fork.\"],\"en\":[\"A new version is noticed within 5 minutes, and Update appears only once the update can be installed from Greasy Fork.\"]},{\"version\":\"1.15-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Если в конце финальной закупки монет чуть меньше минимума, лишние части героев продаются по одной, пока не хватит; иначе не продаётся ничего.\"],\"en\":[\"If coins are just below the minimum at the end of the final purchase, surplus hero parts are sold one by one to reach it; otherwise none are sold.\"]},{\"version\":\"1.14-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Бой на точке отправляется так же, как с «Исправить» помощника; «Стоп» сразу прерывает подбор победы и поиск проигрыша.\",\"Прогон не начинает бой с главным боссом или без пропуска и встаёт с окном сбоя.\"],\"en\":[\"Point battles are sent the same way as with the helper's Fix; Stop now interrupts the win search and the loss search at once.\",\"The script will not start a main boss battle or a battle without skip; it stops with an error window instead.\"]},{\"version\":\"1.13-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Подбор победы на точке ищет по всей длине боя, а не только до 25-й секунды: меньше проигранных точек и лишних заходов.\"],\"en\":[\"The win search on a point now covers the whole battle, not just the first 25 seconds: fewer lost points and repeated runs.\"]},{\"version\":\"1.12-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Улучшенная победа на точке и найденный проигрыш отправляются через 1–2 с; раньше победа ждала длину боя, 40–60 с.\"],\"en\":[\"An improved win on a point and a found throw loss are sent after 1–2 s; before, the win waited 40–60 s for the battle length.\"]},{\"version\":\"1.11-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Таблица готовых сборок без пустот: колонки по ширине содержимого, ники авторов помещаются, длинный переносится, а не обрезается.\"],\"en\":[\"The ready-made builds table has no empty gaps: columns fit their content, author names fit, long ones wrap instead of being cut.\"]},{\"version\":\"1.10-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Ссылки в окне готовых сборок ведут на страницы текущего события.\",\"Сборка без Эмблемы капитала первой идёт без проходных и без проигрыша точки.\"],\"en\":[\"Links in the ready-made builds window lead to the current event's pages.\",\"A build whose first emblem is not Emblem of Capital runs without carry heroes and without a throw.\"]},{\"version\":\"1.09-beta\",\"date\":\"2026-10-31\",\"ru\":[\"О новой версии дополнение узнаёт за полчаса, а окно настройки показывает «Обновить», не закрываясь.\",\"Колонка прогресса в журнале больше не прокручивается вбок, булавка закрепа — внутри иконки.\"],\"en\":[\"A new version is noticed within half an hour, and the setup window shows Update without being reopened.\",\"The progress column in the run log no longer scrolls sideways; the pin icon stays inside the tile.\"]},{\"version\":\"1.08-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Окно «Остановлено» и другие итоговые окна помощника больше не прячутся под журналом.\",\"В колонке прогресса — группа лишних питомцев на продажу; журнал уже, монеты в шапке крупнее и зелёные.\"],\"en\":[\"The Stopped window and other result windows of the helper no longer hide under the run log.\",\"The progress column shows a group of extra pets to sell; the run log is narrower, header coins are larger and green.\"]},{\"version\":\"1.07-beta\",\"date\":\"2026-10-31\",\"ru\":[\"В окне выбора героев — поиск по части имени на языке игры.\",\"Кнопка «Обновить» теперь выглядит как зелёная кнопка помощника.\"],\"en\":[\"The hero picker has a search field: type part of a name in the game's language.\",\"The Update button now looks like the helper's green button.\"]},{\"version\":\"1.06-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Окно настройки по умолчанию без проходных и героя для проигрыша, точка проигрыша — 5; сохранённый выбор не меняется.\",\"Готовые сборки подбирают проходных и героя для проигрыша по усилению игрока; подсказка на «Поехали» их называет.\"],\"en\":[\"The setup window defaults to no carry heroes and no throwing hero, throw point 5; saved choices are kept.\",\"Ready-made builds pick carry heroes and the throwing hero by your buff; the Let's go tooltip names them.\"]},{\"version\":\"1.05-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Подменю убрано: пункт «Приключение (Arch)» в «Разном» сразу открывает окно настройки.\",\"Номер версии и кнопка «Обновить» — в левом верхнем углу окна настройки; после прогона ничего само не открывается.\"],\"en\":[\"No submenu: the Adventure (Arch) item in the helper's Others menu opens the setup window directly.\",\"The version number and the Update button are in the top left of the setup window; nothing opens by itself after a run.\"]},{\"version\":\"1.04-beta\",\"date\":\"2026-10-31\",\"ru\":[\"При загрузке игры дополнение проверяет новую версию; если она вышла — меню показывает её номер и кнопку «Обновить».\"],\"en\":[\"On game load the add-on checks for a new version; if there is one, the menu shows its number and an Update button.\"]},{\"version\":\"1.03-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Колонка прогресса в журнале — по пять иконок в ряд, состав из пяти героев помещается одним рядом.\"],\"en\":[\"The progress column in the run log shows five icons per row, so a five-hero team fits in one row.\"]},{\"version\":\"1.02-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Журнал пишет действия в лавке — закреп, снятие закрепа, покупку и продажу — с иконками героев и питомцев; у покупки и продажи — цена.\"],\"en\":[\"The run log shows stall actions (pin, unpin, buy, sell) with hero and pet icons; buys and sells show the price.\"]},{\"version\":\"1.01-beta\",\"date\":\"2026-10-31\",\"ru\":[\"В журнале слева — колонка прогресса: иконки героев и питомцев сборки, под каждой «есть/нужно», закреплённые — с булавкой.\",\"Исправлен журнал: свёрнутая строка не переносится, после разворачивания видны последние строки, бой на точке виден свёрнутым.\"],\"en\":[\"The run log has a progress column on the left: build heroes and pets with have/need under each icon; pinned ones show a pin.\",\"Run log fixes: the collapsed line no longer wraps, expanding shows the latest lines, point battles are visible when collapsed.\"]},{\"version\":\"1.00-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Журнал можно таскать за шапку и сворачивать до двух строк; место и свёрнутость запоминаются.\",\"Новая строка «Точка N взята» после подтверждённой победы; номера версий теперь с 1.00 и пометкой beta.\"],\"en\":[\"The run log can be dragged by its header and collapsed to two lines; its position and state are remembered.\",\"New run log line \\\"Point N taken\\\" after a confirmed win; versions are now numbered from 1.00 with a beta tag.\"]},{\"version\":\"0.99-alpha\",\"date\":\"2026-10-27\",\"ru\":[\"Окна сбоя показывают версию дополнения и свёрнутое «Подробнее» с текстом ошибки, который можно скопировать.\",\"Журнал пишет, найдена ли улучшенная победа и когда она уйдёт; после каждого боя на точке — строка в консоли.\"],\"en\":[\"Error windows show the add-on version and a collapsible Details section with the error text you can copy.\",\"The run log says whether an improved win was found and when it will be sent; each point battle adds a console line.\"]},{\"version\":\"0.98-alpha\",\"date\":\"2026-10-26\",\"ru\":[\"С Эмблемой капитала окно настройки не даёт выбрать проходных, которых не взять к точке 1, и говорит, кого дают на старте.\",\"Если проходного 60 заходов подряд нет ни на руках, ни в лавке на точке 1, прогон встаёт, а не сбрасывает главу без конца.\"],\"en\":[\"With Emblem of Capital, the setup window rejects carry heroes that cannot be obtained by point 1 and lists the starting heroes.\",\"If a carry hero is neither owned nor in the stall at point 1 for 60 runs in a row, the script stops instead of resetting the chapter.\"]},{\"version\":\"0.97-alpha\",\"date\":\"2026-10-26\",\"ru\":[\"Дополнение снова работает: в игре талисманы стали эмблемами, окно настройки больше не срывается.\",\"Эмблемы, которые в игре не выпадают, в окне настройки не показываются; в текстах — «эмблема» и «Эмблема капитала».\"],\"en\":[\"The add-on works again: the game renamed talismans to emblems, and the setup window no longer fails to open.\",\"Emblems the game never offers are hidden in the setup window; texts now say emblem and Emblem of Capital.\"]},{\"version\":\"0.96-alpha\",\"date\":\"2026-10-19\",\"ru\":[\"В Приключении без Бездны пункт меню сообщает, что дополнение работает только с Бездной, и ничего не грузит заранее.\"],\"en\":[\"In an Adventure without the Abyss, the menu item says the add-on only works with the Abyss and preloads nothing.\"]},{\"version\":\"0.95-alpha\",\"date\":\"2026-10-19\",\"ru\":[\"Пока готовых сборок нет, окно показывает, когда они появятся, и ссылки на группы Telegram, каналы YouTube и сайты.\",\"Пустой список сборок не хранится: новые сборки видны сразу при следующем открытии окна.\"],\"en\":[\"While there are no ready-made builds, the window says when they will appear and links Telegram groups, YouTube channels and sites.\",\"An empty builds list is not cached: new builds show up the next time the window is opened.\"]},{\"version\":\"0.94-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Внутренние изменения, для игрока без изменений.\"],\"en\":[\"Internal changes, nothing changes for players.\"]},{\"version\":\"0.93-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. У окна выбора героев отдельным файлом — лицензия MIT и примеры в описании.\"],\"en\":[\"Nothing changes for players. The standalone hero picker file gets an MIT license and usage examples.\"]},{\"version\":\"0.92-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. Окно выбора отдельным файлом умеет открываться с героями и питомцами события и рангами 80/100/130.\"],\"en\":[\"Nothing changes for players. The standalone picker file can open with the event's heroes, pets and ranks 80/100/130.\"]},{\"version\":\"0.91-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. Окно выбора героев и питомцев собрано и отдельным файлом, чтобы его мог взять помощник.\"],\"en\":[\"Nothing changes for players. The hero and pet picker is also built as a standalone file the helper can use.\"]},{\"version\":\"0.90-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. Проверена работа с новой сборкой игры и помощником 2.463.\"],\"en\":[\"Nothing changes for players. Checked against the new game build and helper 2.463.\"]},{\"version\":\"0.89-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Внутренние описания запросов к серверу дополнены, для игрока без изменений.\"],\"en\":[\"Internal descriptions of server requests extended, nothing changes for players.\"]},{\"version\":\"0.88-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Внутреннее описание запросов игры к серверу, для игрока без изменений.\"],\"en\":[\"Internal description of the game's server requests, nothing changes for players.\"]},{\"version\":\"0.87-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Внутреннее описание данных игры, для игрока без изменений.\"],\"en\":[\"Internal description of the game data, nothing changes for players.\"]},{\"version\":\"0.86-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Окно настройки готовится заранее в фоне: первое открытие — около 0,2 с вместо 0,5–1,1 с, игра не замирает.\"],\"en\":[\"The setup window is prepared in the background: the first open takes about 0.2 s instead of 0.5–1.1 s, the game does not stall.\"]},{\"version\":\"0.85-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Первое за сессию открытие окна больше не подвешивает игру на 0,4 с.\"],\"en\":[\"The first window opened in a session no longer freezes the game for 0.4 s.\"]},{\"version\":\"0.84-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Окно настройки больше не меняет ширину при выборе талисмана.\"],\"en\":[\"The setup window no longer changes width when you pick a talisman.\"]},{\"version\":\"0.83-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Повторное «Изменить» открывает окно выбора сразу: около 18 мс вместо 140.\"],\"en\":[\"Pressing Edit again opens the picker at once: about 18 ms instead of 140.\"]},{\"version\":\"0.82-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Окна открываются быстрее: надписи рисуются разом, окно выбора — около 0,14 с вместо 0,2 с.\"],\"en\":[\"Windows open faster: texts are drawn in one pass, the picker opens in about 0.14 s instead of 0.2 s.\"]},{\"version\":\"0.81-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Прокрутка списка героев в окне выбора плавная, вкладки переключаются сразу.\",\"Список героев помнит прокрутку после перехода на вкладку питомцев.\"],\"en\":[\"Scrolling the hero list in the picker is smooth, tabs switch instantly.\",\"The hero list keeps its scroll position after visiting the pets tab.\"]},{\"version\":\"0.80-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Во время события окна загружают нужное заранее: первое открытие окна выбора — около 0,75 с вместо 2,2–2,6 с.\"],\"en\":[\"During an event, windows preload what they need: the first picker open takes about 0.75 s instead of 2.2–2.6 s.\"]},{\"version\":\"0.79-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Окно выбора отвечает на щелчок сразу: щелчок по герою — около 30 мс вместо 350.\"],\"en\":[\"The picker reacts to clicks at once: selecting a hero takes about 30 ms instead of 350.\"]},{\"version\":\"0.78-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Портреты в окнах легче, первое открытие окна выбора — около 2,7 с вместо 3,9 с.\"],\"en\":[\"Lighter portraits in windows; the first picker open takes about 2.7 s instead of 3.9 s.\"]},{\"version\":\"0.77-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Внутренняя перестройка окна выбора, для игрока без изменений.\"],\"en\":[\"Internal rework of the picker, nothing changes for players.\"]},{\"version\":\"0.76-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Исправлено: двойной щелчок по «Изменить» при первом открытии открывал два окна выбора, и состав мог сохраниться старым.\"],\"en\":[\"Fixed: double-clicking Edit on the first open opened two pickers, and the team could be saved with the old picks.\"]},{\"version\":\"0.75-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Внутренние изменения окон, для игрока без изменений.\"],\"en\":[\"Internal changes to windows, nothing changes for players.\"]},{\"version\":\"0.74-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Окно выбора состава выглядит как окно игры «Собери команду»: шрифт, кнопки, пустые места, фон и звёзды как в игре.\",\"Пустые места в окне настройки — тоже как в игре.\"],\"en\":[\"The team picker now looks like the game's own team window: game font, buttons, empty slots, background and stars.\",\"Empty slots in the setup window also match the game.\"]},{\"version\":\"0.73-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Почти одинаковые оттенки в окнах и журнале сведены в один, на вид всё как прежде.\"],\"en\":[\"Nearly identical shades in windows and the run log are unified; everything looks the same.\"]},{\"version\":\"0.72-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Со старым помощником дополнение не запускается, но пишет «HeroWarsHelper устарел, обновите его». Раньше молча не вставало.\"],\"en\":[\"With an outdated helper the add-on does not start but shows \\\"HeroWarsHelper is outdated, please update it\\\"; before, it failed silently.\"]},{\"version\":\"0.71-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Строка «Тратим лишние монеты» в журнале по окончании траты показывает итог: монеты и бонус, как в окне «Готово».\"],\"en\":[\"The \\\"Spending extra coins\\\" run log line shows the result when spending ends: coins and bonus, as in the Done window.\"]},{\"version\":\"0.70-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Герой для проигрыша: сначала основная роль «Поддержка», потом она же среди дополнительных, затем так же «Танк», потом любой.\",\"Внутри каждой ступени — у кого меньше фрагментов.\"],\"en\":[\"Throwing hero: main Support role first, then Support as a secondary role, then the same for Tank, then anyone.\",\"Within each step, the hero with the fewest fragments goes first.\"]},{\"version\":\"0.69-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Убран неиспользуемый код. «Старт» больше не требует от помощника таймера обратного отсчёта: у журнала свой отсчёт.\"],\"en\":[\"Unused code removed. Start no longer needs the helper's countdown timer: the run log has its own countdown.\"]},{\"version\":\"0.68-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"В окне настройки до пяти героев для проигрыша; точку проигрывает один — самый слабый из тех, что на руках (поддержка, затем танк).\",\"Хватает одного героя из списка: остальных не докупаем и не закрепляем.\"],\"en\":[\"Setup window: up to five throwing heroes; one hero throws the point, the weakest one on hand (support first, then tank).\",\"One hero from the list is enough: the others are not bought or pinned.\"]},{\"version\":\"0.67-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Строка закупки в журнале показывает итог — монеты и чего не хватает после последней покупки, а не числа с начала закупки.\"],\"en\":[\"The purchase line in the run log now shows the result: coins and what is missing after the last purchase, not the numbers from the start.\"]},{\"version\":\"0.66-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Только тесты, для игрока без изменений.\"],\"en\":[\"Tests only, nothing changes for players.\"]},{\"version\":\"0.65-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Сбой кнопок «Изменить» в окне настройки, «Обновить» в окне сборок и возврата в меню теперь пишется в консоль.\"],\"en\":[\"Failures of the Edit button in the setup window, Refresh in the ready-made builds window and the return to the menu are now logged to the console.\"]},{\"version\":\"0.64-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Форматирование кода, для игрока без изменений.\"],\"en\":[\"Code formatting, nothing changes for players.\"]},{\"version\":\"0.63-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Если окно настройки закрыло другое окно помощника (например, «Ошибка»), это считается «Отменой»: идущий прогон больше не встаёт молча.\",\"Исправлены зависания прежнего прогона при двух окнах настройки подряд и при сбое нового «Старт».\"],\"en\":[\"If another helper window (e.g. Error) closes the setup window, it counts as Cancel: the auto-run in progress no longer stalls silently.\",\"Fixed the previous auto-run hanging with two setup windows in a row or when a new Start fails.\"]},{\"version\":\"0.62-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Только тесты, для игрока без изменений.\"],\"en\":[\"Tests only, nothing changes for players.\"]},{\"version\":\"0.61-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Только тесты, для игрока без изменений.\"],\"en\":[\"Tests only, nothing changes for players.\"]},{\"version\":\"0.60-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Исправлено: при нескольких запусках подряд прогоны шли одновременно; теперь начинается только последний.\"],\"en\":[\"Fixed: several starts in a row ran auto-runs at the same time; now only the last one starts.\"]},{\"version\":\"0.59-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"На странице один прогон: новый «Старт» останавливает идущий — тот доводит бой и действие в лавке, затем начинается новый.\",\"Раньше два прогона шли рядом, а «Стоп» останавливал только второй.\"],\"en\":[\"One auto-run per page: a new Start stops the running one; it finishes the battle and the stall action, then the new one begins.\",\"Before, two auto-runs ran side by side and Stop only stopped the second one.\"]},{\"version\":\"0.58-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Внутренние исправления после переделки 0.57, для игрока без изменений.\"],\"en\":[\"Internal fixes after the 0.57 rework, nothing changes for players.\"]},{\"version\":\"0.57-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренняя переделка прогона, для игрока без изменений.\"],\"en\":[\"Internal rework of the auto-run, nothing changes for players.\"]},{\"version\":\"0.56-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренняя переделка кода монет лавки и сборок, для игрока без изменений.\"],\"en\":[\"Internal rework of the stall coins and ready-made builds code, nothing changes for players.\"]},{\"version\":\"0.55-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Данные игры читаются в одном месте, для игрока без изменений.\"],\"en\":[\"Game data is read in one place, nothing changes for players.\"]},{\"version\":\"0.54-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренние изменения, для игрока без изменений.\"],\"en\":[\"Internal changes, nothing changes for players.\"]},{\"version\":\"0.53-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренний стенд проверки поведения, для игрока без изменений.\"],\"en\":[\"Internal behaviour test bench, nothing changes for players.\"]},{\"version\":\"0.52-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Уточнены внутренние описания, для игрока без изменений.\"],\"en\":[\"Internal descriptions refined, nothing changes for players.\"]},{\"version\":\"0.51-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Весь код дополнения переведён на TypeScript, для игрока без изменений.\"],\"en\":[\"All add-on code is now TypeScript, nothing changes for players.\"]},{\"version\":\"0.50-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Перевод на TypeScript продолжен, для игрока без изменений.\"],\"en\":[\"TypeScript migration continued, nothing changes for players.\"]},{\"version\":\"0.49-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Перевод на TypeScript продолжен, для игрока без изменений.\"],\"en\":[\"TypeScript migration continued, nothing changes for players.\"]},{\"version\":\"0.48-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Перевод на TypeScript продолжен, для игрока без изменений.\"],\"en\":[\"TypeScript migration continued, nothing changes for players.\"]},{\"version\":\"0.47-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Глава считается платной по цене входа: выбрать можно только бесплатную, а если глава стала платной, прогон останавливается.\",\"Лавка события находится и там, где у события несколько лавок (например, ещё фестивальная).\"],\"en\":[\"A chapter counts as paid by its entry price: only a free one can be chosen, and if a chapter becomes paid the script stops.\",\"The event stall is now found in events with several stalls (e.g. an extra festival stall).\"]},{\"version\":\"0.46-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Начат перевод кода на TypeScript, для игрока без изменений.\"],\"en\":[\"Started moving the code to TypeScript, nothing changes for players.\"]},{\"version\":\"0.45-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренняя перестройка кода, для игрока без изменений.\"],\"en\":[\"Internal code cleanup, nothing changes for players.\"]},{\"version\":\"0.44-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Код разложен по папкам, для игрока без изменений.\"],\"en\":[\"Code reorganized into folders, nothing changes for players.\"]},{\"version\":\"0.43-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Новая сборка скрипта: один несжатый файл. Для игрока без изменений.\"],\"en\":[\"New build process: a single uncompressed file. Nothing changes for players.\"]},{\"version\":\"0.42-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Окно готовых сборок: подписи столбцов больше не наезжают друг на друга.\"],\"en\":[\"Ready-made builds window: column headers no longer overlap.\"]},{\"version\":\"0.41-alpha\",\"date\":\"2026-09-30\",\"ru\":[\"Галка «Оставлять лишние монеты» по умолчанию снята: лишнее после финальной лавки тратится до бонуса автора сборки.\",\"Уже сохранённый выбор не меняется.\"],\"en\":[\"“Keep extra coins” is now off by default: extra coins after the final stall are spent up to the build author's bonus.\",\"An already saved choice stays as it was.\"]},{\"version\":\"0.40-alpha\",\"date\":\"2026-09-30\",\"ru\":[\"Готовые сборки других игроков: кнопка в окне настройки, список и запуск прогона по выбранной сборке одной кнопкой.\",\"В прогоне под Талисман капитала можно выбрать точку проигрыша: 5 или 7, по умолчанию 7.\"],\"en\":[\"Ready-made builds from other players: a button in the setup window, a list and one-click start of the chosen build.\",\"In a Talisman of Capital run you can choose which point to throw: 5 or 7, default 7.\"]},{\"version\":\"0.39-alpha\",\"date\":\"2026-09-30\",\"ru\":[\"Прогон без Талисмана капитала меньше тратит на обновления лавки; проигрыш точки — сразу новый заход.\",\"Галка «Остановиться перед Архидемоном» при несобранном составе; пункт в «Разном» не пропадает; за 10 мин до конца события заход не начинается.\"],\"en\":[\"Runs without the Talisman of Capital spend less on stall refreshes; losing a point starts a new run right away.\",\"Option to stop before the Archdemon with an incomplete team; menu item no longer disappears; no new run within 10 min of the event end.\"]},{\"version\":\"0.38-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Синхронизация после прогона больше не показывает окно обновления игры, меню ArchRank снова открывается.\",\"Тонкая полоса прокрутки журнала в цветах игры.\"],\"en\":[\"Sync after the script ends no longer shows the game's update window, and the ArchRank menu opens again.\",\"Thin run log scrollbar in game colors.\"]},{\"version\":\"0.37-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"После остановки или сбоя меню ArchRank больше не открывается поверх кнопки обновления игры; остаются итог и синхронизация.\"],\"en\":[\"After a stop or failure the ArchRank menu no longer opens over the game's update button; the summary and sync remain.\"]},{\"version\":\"0.36-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Найденный проигрыш больше не ждёт весь бой: пауза как у игрока, который пропустил бой.\",\"Строка поиска проигрыша в журнале показывает итог и отсчёт до отправки.\"],\"en\":[\"Throwing a point with a found loss no longer waits for the whole battle: the pause is like a player skipping it.\",\"The loss search line in the run log shows the result and a countdown to sending.\"]},{\"version\":\"0.35-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"При «Старт» проверяется помощник: если чего-то не хватает, прогон не запускается и пишет, чего именно. Нужен HeroWarsHelper 2.459+.\",\"После «Стоп», сбоя и платной главы игра синхронизируется с сервером.\"],\"en\":[\"On Start the script checks the helper: if something is missing, it does not start and lists what. Requires HeroWarsHelper 2.459+.\",\"After Stop, a failure or a paid chapter the game syncs with the server.\"]},{\"version\":\"0.34-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Поиск проигрыша: если автобой героем для проигрыша выигрывает точку, скрипт подбирает момент «авто» с проигрышем.\",\"Проигрывать можно проходным героем, который уже есть, без покупки героя для проигрыша.\"],\"en\":[\"Loss search for throwing: if auto-battle with the throwing hero wins the point, the script finds an auto moment that loses.\",\"A carry hero you already have can throw the point, no need to buy a throwing hero.\"]},{\"version\":\"0.33-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Закрепы переделаны: пересчитываются по всей лавке и снимаются, когда герой набрал цель; в финальной лавке закрепов нет.\",\"Нужный питомец за полную цену — только последний недостающий; без Талисмана капитала закрепов нет.\"],\"en\":[\"Pins reworked: recalculated over the whole stall and removed once a hero reaches the target; no pins in the final stall.\",\"A needed pet at full price only as the last missing one; no pins in runs without the Talisman of Capital.\"]},{\"version\":\"0.32-alpha\",\"date\":\"2026-09-27\",\"ru\":[\"Учитываются монеты за обмен жизней на последней точке перед Архидемоном: скрипт больше не перестаёт покупать раньше времени.\"],\"en\":[\"Coins from the lives exchange on the last point before the Archdemon are now counted; the script no longer stops buying too early.\"]},{\"version\":\"0.31-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Запросы к игре, их порядок и темп как у клиента игры: паузы, время боя, открытие лавки.\",\"Сервер не принял бой — прогон останавливается; «Стоп» в паузе перед сбросом главы её больше не сбрасывает.\"],\"en\":[\"Requests to the game, their order and pace now match the game client: pauses, battle timing, stall opening.\",\"If the server rejects a battle, the script stops; Stop during the pause before a chapter reset no longer resets it.\"]},{\"version\":\"0.30-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В шапку скрипта добавлена лицензия для публикации на Greasy Fork, код не менялся.\"],\"en\":[\"Added a license line to the script header for Greasy Fork publishing; code unchanged.\"]},{\"version\":\"0.29-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Вместо бонуса талисмана в % — поле «Монета Лавки: минимум»; перед Архидемоном проверяется, что монет не меньше.\",\"Нужные питомцы без скидки покупаются, только когда героям не хватает не больше одного фрагмента.\"],\"en\":[\"The talisman bonus % field is replaced by “Stall coins: minimum”; before the Archdemon the script checks coins are not below it.\",\"Needed pets without a discount are bought only when heroes lack at most one fragment.\"]},{\"version\":\"0.28-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Прогон под Талисман капитала закрепляет и скупает питомцев со скидкой, потом продаёт лишних.\",\"Номер версии в окне настройки.\"],\"en\":[\"Talisman of Capital runs pin and buy discounted pets, then sell the extra ones.\",\"Version number in the setup window.\"]},{\"version\":\"0.27-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Порядок героев в ряду как в игре; у проходных героев выбирается ранг.\",\"На точке 1 нужен только фиолетовый ранг, до выбранного проходные докупаются по ходу.\"],\"en\":[\"Hero order in rows matches the game; carry heroes now have a rank.\",\"Point 1 needs only purple rank; carry heroes are topped up to the chosen rank along the way.\"]},{\"version\":\"0.26-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Проигрываем последнюю точку перед Архидемоном, а не шестую; герой для проигрыша один и может быть не из проходных.\",\"Новое поле: число обновлений лавки на последней точке, чтобы найти героя для проигрыша.\"],\"en\":[\"The last point before the Archdemon is thrown instead of the sixth; one throwing hero, may be outside the carry heroes.\",\"New field: number of stall refreshes on the last point to find the throwing hero.\"]},{\"version\":\"0.25-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В окне настройки у проходных героев и героя для проигрыша мест столько, сколько выбрано героев.\"],\"en\":[\"The setup window shows as many slots for carry and throwing heroes as are chosen.\"]},{\"version\":\"0.24-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Проходные герои и герой для проигрыша выбираются в окне выбора героев, а не вводом номеров.\",\"Поле «Дополнительный проходной» убрано.\"],\"en\":[\"Carry heroes and the throwing hero are picked in a hero selection window instead of typing numbers.\",\"The “Extra carry hero” field is removed.\"]},{\"version\":\"0.23-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Иконки талисманов из игры, выбранные видны в блоке цели; целевой состав — от одного до пяти героев, питомец не обязателен.\",\"Фон окна выбора неподвижный, экран больше не тормозит.\"],\"en\":[\"Talisman icons from the game, chosen ones shown in the target block; the target team is 1 to 5 heroes, pet optional.\",\"The selection window background is static, so the screen no longer lags.\"]},{\"version\":\"0.22-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Рамки героев и питомцев как в окне «Собери команду» события, под портретом анимированная звезда.\"],\"en\":[\"Hero and pet frames match the event's team-building window, with an animated star under the portrait.\"]},{\"version\":\"0.21-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Окно выбора состава ближе к игровому: текст, вкладки, размытый фон; кнопка «Изменить» выглядит как «Начать».\",\"Основного питомца можно снять щелчком по нему в нижнем ряду или повторным щелчком в сетке.\"],\"en\":[\"The team selection window looks closer to the game: text, tabs and blurred background; the Edit button looks like Start.\",\"The main pet is removed by clicking it in the bottom row or clicking it again in the grid.\"]},{\"version\":\"0.20-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Окно выбора состава собрано из элементов интерфейса самой игры: рамки, вкладки, плашки рангов, кнопки.\",\"Окно покровителя и блок цели в окне настройки тоже в игровом виде.\"],\"en\":[\"The team selection window is built from the game's own interface: frames, tabs, rank badges, buttons.\",\"The patron window and the target block in the setup window also look like the game.\"]},{\"version\":\"0.19-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Кнопка «Изменить» открывает окно выбора целевого состава: герои с рангом 80/100/130, основной питомец, покровители.\",\"«Сохранить» записывает состав и включает «Начать»; «Отмена» и крестик больше не оставляют под окном подменю.\"],\"en\":[\"The Edit button opens the target team window: heroes with rank 80/100/130, the main pet and patrons.\",\"Save stores the team and enables Start; Cancel and the close button no longer leave the submenu open behind.\"]},{\"version\":\"0.18-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В подменю вместо «Id питомцев» неактивный пункт «ArchRank(auto)», он появится позже; окно «Id питомцев» убрано.\"],\"en\":[\"In the submenu, “Pet IDs” is replaced by an inactive “ArchRank(auto)” item, coming later; the Pet IDs window is removed.\"]},{\"version\":\"0.17-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Убрана подсказка под вторым талисманом: уже выбранный талисман и так серый.\"],\"en\":[\"Removed the hint under the second talisman: an already chosen talisman is greyed out anyway.\"]},{\"version\":\"0.16-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Кнопка «Дальше» в окне настройки стала «Начать».\",\"Без целевого состава «Начать» неактивна, под блоком цели подсказка.\"],\"en\":[\"The Next button in the setup window is now Start.\",\"Start stays inactive until a target team is chosen, with a hint under the target block.\"]},{\"version\":\"0.15-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Иконки питомцев, которых нет в кеше игры, подгружаются из файлов игры.\",\"Рамки в блоке цели чуть толще.\"],\"en\":[\"Pet icons missing from the game cache are loaded from the game's files.\",\"Frames in the target block are slightly thicker.\"]},{\"version\":\"0.14-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Промежуточная версия, в игру не ставилась.\",\"Блок «Цель — собрать этот состав» показывает сохранённый состав; строка ввода состава убрана из окна настройки.\"],\"en\":[\"Intermediate version, not meant for installing.\",\"The “Goal — build this team” block shows the saved team; the team input line is removed from the setup window.\"]},{\"version\":\"0.13-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В блоке основного состава слот без картинки остаётся пустым, без буквы имени.\"],\"en\":[\"In the main team block, a slot without a picture stays empty instead of showing a name letter.\"]},{\"version\":\"0.12-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Лишние герои из купленных лотов продаются сразу при любом талисмане, а не только при богатстве.\",\"В окне настройки появился блок «Основной состав», пока только вид: состав по-прежнему задаётся строкой.\"],\"en\":[\"Extra heroes from bought lots are sold right away with any talisman, not only with wealth.\",\"The setup window gets a “Main team” block, appearance only for now: the team is still set by the input line.\"]},{\"version\":\"0.11-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Журнал захода сдвинут левее, чтобы не закрывать крестики окон игры.\"],\"en\":[\"The run log is moved left so it no longer covers the close buttons of game windows.\"]},{\"version\":\"0.10-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Вместо мигающей строки прогресса — журнал захода справа: шаги по строкам, причина провала, таймер перезапуска, кнопка «Стоп».\"],\"en\":[\"A run log replaces the blinking progress line: steps line by line on the right, failure reason, restart timer, Stop button.\"]},{\"version\":\"0.09-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Пункт в «Разном» называется «Приключение (Arch)», по имени события в игре.\"],\"en\":[\"The item in Others is now called “Adventure (Arch)”, after the event name in the game.\"]},{\"version\":\"0.08-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Проигрыш шестой точки уходит обычным автобоем: настройка помощника «Исправить» больше не превращает его в победу.\"],\"en\":[\"Throwing the sixth point goes as a plain auto-battle: the helper's “Fix it” setting no longer turns it into a win.\"]},{\"version\":\"0.07-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Обновление лавки на первой точке засчитывают только неизвестные карты дешевле 16; купленные по галке дороже — нет.\"],\"en\":[\"On the first point only unknown cards cheaper than 16 count towards the stall refresh; pricier ones bought via the checkbox don't.\"]},{\"version\":\"0.06-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Известная карта покупается, только если дешевле базовой продажи: пара дешевле 16, одиночка дешевле 8; лишнее продаётся сразу.\",\"Неизвестные карты — только дешевле 16; галка «Скупать неизвестные карты по любой цене» снимает ограничение.\"],\"en\":[\"A known card is bought only below its base sell price: a pair under 16, a single under 8; extras are sold at once.\",\"Unknown cards are bought only under 16; the “Buy unknown cards at any price” checkbox lifts this limit.\"]},{\"version\":\"0.05-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Пункт в «Разном» называется «New Hero(Arch)», внутри подменю «ArchRank» и «Id питомцев».\",\"Пауза между заходами случайная, 1–2 секунды вместо 15.\"],\"en\":[\"The item in Others is called “New Hero(Arch)”, with a submenu “ArchRank” and “Pet IDs”.\",\"The pause between runs is now random, 1–2 seconds instead of 15.\"]},{\"version\":\"0.04-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Окно настройки компактнее: питомцы и талисманы в два столбика, ширина ограничена.\",\"Поля стратегии богатства снова скрыты, если на первой точке не богатство.\"],\"en\":[\"The setup window is more compact: pets and talismans in two columns, limited width.\",\"Wealth strategy fields are hidden again when the first point is not wealth.\"]},{\"version\":\"0.03-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"В окне настройки появились иконки питомцев.\",\"Талисман, выбранный в одном блоке, в другом серый; выбор серого переводит соседний блок на «любой».\"],\"en\":[\"Pet icons appear in the setup window.\",\"A talisman chosen in one block is greyed out in the other; picking a greyed one switches the other block to “any”.\"]},{\"version\":\"0.02-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Исправлен запуск в Tampermonkey: раньше дополнение там молча не запускалось.\"],\"en\":[\"Fixed startup in Tampermonkey: the add-on used to silently fail to start there.\"]},{\"version\":\"0.01alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Первая версия: отдельное дополнение к HeroWarsHelper с кнопкой ArchRank для прогона Архидемона.\",\"Умеет: бесплатная Бездна I, два талисмана перед боями 2 и 8, остановка перед Архидемоном, путь богатства и обычный путь.\"],\"en\":[\"First release: a separate add-on for HeroWarsHelper with an ArchRank button for the Archdemon auto-run.\",\"It handles a free Abyss I, two talismans before battles 2 and 8, a stop before the Archdemon, the wealth path and the normal path.\"]}]");
+	var changelog_default = JSON.parse("[{\"version\":\"1.53-beta\",\"date\":\"2026-11-28\",\"ru\":[\"Если сервер игры отклоняет запросы («too many tries», «abnormal speed» и другие отказы), прогон больше не срывается: он встаёт на паузу на 120 секунд с окном — «Продолжить» с таймером или «Остановить». По таймеру прогон сам продолжается с того же места. Если сервер снова отказал в течение 5 минут, следующая пауза на минуту дольше.\",\"Окно готовых сборок открывается на главе, которую вы выбрали в нём в прошлый раз, а после правки своей сборки — на её главе (или на «Все», если стояло «Все»).\"],\"en\":[\"If the game server rejects requests («too many tries», «abnormal speed» and other refusals), the run no longer fails: it pauses for 120 seconds with a window — «Continue» with a countdown or «Stop». When the countdown ends, the run goes on by itself from the same place. If the server refuses again within 5 minutes, the next pause is a minute longer.\",\"The ready-made builds window opens on the chapter you picked in it last time, and after editing your own build — on that build's chapter (or on \\\"All\\\" if \\\"All\\\" was picked).\"]},{\"version\":\"1.52-beta\",\"date\":\"2026-11-28\",\"ru\":[\"Свои готовые сборки. Кнопка «Сохранить как сборку» рядом с «Готовыми сборками» в окне настройки сохраняет текущую настройку: глава — отмеченная, усиление — ваше, монеты — минимум из окна; урон можно указать по желанию. Сборки хранятся только в этом браузере, никуда не отправляются и переживают смену события.\",\"В окне готовых сборок — раздел «Мои сборки». У каждой своей: правка, дубль, «Поделиться», удаление и «Поехали».\",\"Правка своей сборки — прямо в окне настройки: меняете состав, настройки, главу, усиление и урон и жмёте «Сохранить» — сборка сохраняется, и вы снова в списке сборок. «Отмена» возвращает в список без изменений. Ваши настройки глав правка не трогает.\",\"Под минимумом монет — запас: сколько монет будет к финалу минус цена пачки и монеты сборки, — видно, реально ли её собрать.\",\"Новый блок «Дополнительная стратегия»: докупка героев перед атакой нужной точки — сколько и кого, с рангами. Указанных героев прогон берёт первыми и только со скидкой и дальше докупает их до ранга, остальные слоты — по обычной схеме. Работает и для ручной настройки, и для своих сборок.\",\"«Поделиться» даёт код сборки. Код вставляется кнопкой «Добавить по коду»; «Экспорт всех» — один код со всеми своими сборками. Повтор своей сборки не добавляется: «Такая сборка уже есть».\",\"В окне готовых сборок сверху — где посмотреть сборки и много полезного по игре: Telegram, YouTube, сайты. Общие сборки с сервера появляются ниже, когда они есть для идущего события.\",\"Если сервер игры перестаёт отвечать, дополнение дольше ждёт и повторяет запросы, а окно сбоя пишет, что пришло на самом деле, и советует перезагрузить страницу (F5) — например, когда игра закрыла сессию из-за долгой активности.\"],\"en\":[\"Your own ready-made builds. «Save as build» next to «Ready-made builds» in the setup window saves the current setup: the chosen chapter, your buff, the window minimum as coins; damage is optional. Builds are kept only in this browser, never sent anywhere and survive an event change.\",\"The ready-made builds window has a «My builds» section. Each of yours has edit, duplicate, share, delete and «Let's go».\",\"You edit your build right in the setup window: change the team, settings, chapter, buff and damage and press «Save» — the build is saved and you are back in the builds list. «Cancel» goes back to the list without changes. Editing does not touch your chapter settings.\",\"Under the coin minimum there is the reserve: coins by the final minus the team price and the build coins, so you see whether the build is realistic.\",\"New «Additional strategy» block: buying heroes before the attack of a chosen point — how many and whom, with ranks. The script buys the heroes you list first and only at a discount and then tops them up to the rank; the other slots follow the usual scheme. Works both for manual setup and for your own builds.\",\"«Share» gives a build code. Add a code with «Add by code»; «Export all» makes one code with all your builds. A repeat of your own build is not added: «This build is already there».\",\"The ready-made builds window starts with where to find builds and lots of useful game info: Telegram, YouTube, websites. Shared builds from the server show up below when there are any for the current event.\",\"If the game server stops answering, the add-on waits longer and repeats requests, and the failure window shows what actually came back and suggests reloading the page (F5) — for example, when the game closed the session after being active too long.\"]},{\"version\":\"1.51-beta\",\"date\":\"2026-11-25\",\"ru\":[\"Новый блок «На свой риск» внизу окна настройки: две галки, общие для всех глав, для ручной настройки и для готовых сборок. Включить их можно только через окно подтверждения, снять — сразу.\",\"«Продавать все лишние части героев в каждой лавке»: у героя остаётся ровно столько частей, сколько нужно по сборке, остальное продаётся сразу — со старта главы и после каждой покупки, даже если ранг героя падает. В самой игре так продать нельзя. Героев, которых прогон возвысит, галка не трогает.\",\"«Убрать все задержки, имитирующие действие реального игрока»: прогон идёт без пауз в лавке, перед боем и после, без паузы пропуска боя и без пауз между заходами. Ожидание главного босса и паузы после сбоев сервера остаются.\",\"Перебор героев для проигрыша: если герой для проигрыша выиграл точку, следующий заход проигрывает следующим по слабости героем. Выиграли все — проигрыш переходит на следующую точку, до последней точки проигрыша в главе. Если и там не проиграл никто, прогон сбрасывает главу и останавливается с окном «стратегия не работает» вместо многочасового кружения. Так же и при указанном герое для проигрыша.\",\"Исправлены мелкие ошибки интерфейса и неточности в описаниях.\"],\"en\":[\"New \\\"At your own risk\\\" block at the bottom of the setup window: two checkboxes shared by all chapters, by manual setup and by ready-made builds. They can be turned on only through a confirmation window; turning them off is instant.\",\"\\\"Sell all extra hero parts in every shop\\\": a hero keeps exactly as many parts as the build needs, the rest is sold at once — at the chapter start and after every purchase, even if the hero's rank drops. The game itself can't sell that way. Heroes the script will ascend are left alone.\",\"\\\"Remove all delays that imitate a real player\\\": the script runs with no pauses in the stall, before and after battles, no battle-skip pause and no pauses between runs. The main boss wait and the pauses after server errors stay.\",\"Throw rotation: if the throwing hero wins the point, the next run throws with the next weakest hero. Once all of them have won, throwing moves to the next point, up to the chapter's last throw point. If nobody loses there either, the script resets the chapter and stops with a \\\"strategy does not work\\\" window instead of spinning for hours. The same applies when a throwing hero is set.\",\"Fixed minor interface bugs and inaccuracies in descriptions.\"]},{\"version\":\"1.50-beta\",\"date\":\"2026-11-22\",\"ru\":[\"Докупка перед атакой больше не ограничена скидками. Порядок: часть проходного, если поднимет его ранг; проходной, которого нет на руках; новый герой со скидкой; закреплённый лот по любой цене; сильнейший новый герой по полной цене; случайная карта — последней.\",\"Лот берётся только ради героя, которого нет на руках: часть уже имеющегося героя лишнего бойца в бой не добавит.\",\"Слоты в бою сначала получают проходные, герои сборки и герой для проигрыша. Лишние герои сверх слотов не воюют и продаются в ближайшей лавке, самый слабый первым. Героев сборки прогон не продаёт: купил четвёртым героя сборки — идёт вчетвером.\",\"Журнал вместо «докупить не на что» пишет точнее: «в лавке нет подходящего героя» или «на героя не хватает монет».\"],\"en\":[\"Buying before an attack is no longer limited to discounts. Order: a carry hero's part if it raises the rank; a carry hero not on hand; a new hero at a discount; a pinned lot at any price; the strongest new hero at full price; a random card last.\",\"A lot is bought only for a hero who is not on hand: a part of a hero you already have adds no extra fighter.\",\"Battle slots go first to carry heroes, build heroes and the throwing hero. Extra heroes beyond the slots don't fight and are sold at the next stall, weakest first. Build heroes are never sold: if the fourth hero bought is from the build, the script fights with four.\",\"The run log says more precisely what went wrong instead of \\\"nothing to buy\\\": \\\"no suitable hero in the stall\\\" or \\\"not enough coins for a hero\\\".\"]},{\"version\":\"1.49-beta\",\"date\":\"2026-11-22\",\"ru\":[\"Герой, докупленный перед атакой, теперь действительно идёт в бой: с точки докупки и до конца главы мест в бою больше на число докупленных. В 1.48 купленный мог остаться в запасе, и точку били вдвоём.\",\"Пустой ответ сервера на конец боя больше не останавливает прогон: через несколько секунд он проверяет состояние главы и, если точка засчитана, идёт дальше, иначе начинает заход заново. Конец боя второй раз не отправляется.\"],\"en\":[\"A hero bought before an attack now really goes into battle: from the buying point to the end of the chapter there are as many extra battle slots as heroes bought. In 1.48 the bought hero could stay in reserve, and the point was fought by two heroes.\",\"An empty server answer to a battle end no longer stops the script: a few seconds later it checks the chapter state and goes on if the point was counted, otherwise it starts the run again. The battle end is never sent twice.\"]},{\"version\":\"1.48-beta\",\"date\":\"2026-11-22\",\"ru\":[\"Окно готовых сборок: над списком выбор главы — «Все» или I…VI, при открытии отмечена глава из окна настройки. На время сборок окно шире, таблица и «Поехали» больше не обрезаются. Строка про автора сборки в шапке убрана.\",\"«Поехали» запускает прогон в той главе, под которую сделана сборка. Не хватает Амулета на эту главу — кнопка серая, подсказка говорит, какой уровень нужен.\",\"Стратегия прогона теперь зависит только от главы, а не от усиления: сборки главы I при любом усилении больше не говорят «стратегии прогона нет».\",\"Стратегия сборки может просить докупку перед атакой на нужной точке: часть проходного, если поднимет ранг; проходной не на руках; любой герой со скидкой.\",\"Окно выбора героев: заголовок больше не наезжает на поле поиска, набранный текст выглядит как в игре.\",\"В окне сбоя первой строкой «Подробнее» — версии дополнения и помощника. Пустой ответ сервера при начале боя — заход заново вместо остановки прогона.\"],\"en\":[\"Ready-made builds window: a chapter choice above the list — \\\"All\\\" or I…VI, with the setup window's chapter marked on opening. The window is wider while builds are shown, so the table and \\\"Let's go\\\" are no longer cut off. The line about the build author in the header is gone.\",\"\\\"Let's go\\\" starts the script in the chapter the build was made for. If your Amulet is too low for that chapter, the button is grey and its hint says which level is needed.\",\"The run strategy now depends only on the chapter, not on the buff: chapter I builds no longer say \\\"no run strategy\\\" at any buff.\",\"A build's strategy can ask to buy heroes before an attack at a given point: a carry hero's part if it raises the rank; a carry hero not on hand; any hero at a discount.\",\"Hero selection window: the title no longer overlaps the search field, and the typed text looks like in the game.\",\"The failure window's \\\"Details\\\" now start with the add-on and helper versions. An empty server answer at a battle start restarts the run instead of stopping the script.\"]},{\"version\":\"1.47-beta\",\"date\":\"2026-11-21\",\"ru\":[\"Внутренняя переработка: расчёт боя ищет нужные поля в клиенте игры по одной общей карте и стал устойчивее к новым сборкам клиента. Для игрока ничего не меняется.\"],\"en\":[\"Internal rework: the battle calculation finds the game client fields through one shared map and copes better with new client builds. Nothing changes for players.\"]},{\"version\":\"1.46-beta\",\"date\":\"2026-11-20\",\"ru\":[\"Поддержка Приключения 23–30 ноября после его переделки игрой: 6 глав, две эмблемы — перед боями 2 и 8, новая лавка события, со старта в каждой главе К'арх и Водрин по 3 части, множители урона по Архидемону ×1…×1,9.\",\"Глава VI, где после главного босса два Архидемона, в окне показывается правильно: 8 точек и все точки проигрыша.\",\"Бирну к точке 1 в этом событии взять нельзя — её нет в новой лавке; Марту можно.\"],\"en\":[\"Support for the November 23–30 Adventure after the game reworked it: 6 chapters, two emblems — before battles 2 and 8, a new event stall, K'arkh and Wodryn with 3 parts each at the start of every chapter, Archdemon damage multipliers ×1…×1.9.\",\"Chapter VI, which has two Archdemons after the main boss, now shows correctly in the window: 8 points and all throw points.\",\"Birna can't be taken to point 1 in this event — she is not in the new stall; Martha can.\"]},{\"version\":\"1.45-beta\",\"date\":\"2026-11-20\",\"ru\":[\"Если сервер включит пересев боя (новое зерно на ультах), заранее посчитанный бой он не примет. На таком бою прогон останавливается с понятной причиной и не отправляет конец боя — бой нужно закончить в игре вручную. Пока сервер так не делает, для игрока ничего не меняется.\"],\"en\":[\"If the server turns on battle reseeding (a new seed on ultimates), it will not accept a battle computed in advance. On such a battle the script stops with a clear reason and does not send the battle end — finish that battle in the game by hand. Until the server does this, nothing changes for players.\"]},{\"version\":\"1.44-beta\",\"date\":\"2026-11-20\",\"ru\":[\"Расчёт боя снова работает на сборке клиента игры от 20 ноября: игра сдвинула внутреннее поле, и расчёт падал с ошибкой «нет сигнала конца боя». Теперь нужные поля ищутся по их смыслу, а не по номеру.\",\"Английские тексты приведены к английской игре: ранги Violet, Orange, Red; части героев — fragments, как в лавке; buff вместо boost; смена эмблем — Emblem refresh.\"],\"en\":[\"The battle calculation works again on the November 20 game client build: the game moved an internal field and the calculation failed with \\\"no battle end signal\\\". The needed fields are now found by what they do, not by their position.\",\"English texts now match the English game: ranks Violet, Orange, Red; hero parts are fragments, as in the stall; buff instead of boost; emblem change is Emblem refresh.\"]},{\"version\":\"1.43-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Окна выбора проходных, героев для проигрыша и «Кого возвысить» снова сохраняют пустой список: проходных скрипт подберёт сам, проигрывает самый слабый на руках, возвышается основной состав. Окно целевого состава по-прежнему просит хотя бы одного героя.\"],\"en\":[\"The carry heroes, throwing heroes and \\\"Whom to ascend\\\" windows can save an empty list again: the script picks carry heroes itself, the weakest hero on hand throws, and the main team is ascended. The target team window still needs at least one hero.\"]},{\"version\":\"1.42-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Короткие подсказки в окне настройки. У проходных: «До выбранного ранга докупаются по ходу главы. Не указаны — скрипт подберёт их сам». У героев для проигрыша: «Проигрывает один, самый слабый из них. Не указаны — скрипт выберет сам».\"],\"en\":[\"Short hints in the setup window. Carry heroes: \\\"Topped up to the chosen rank along the chapter. Not set — the script picks them itself\\\". Throwing: \\\"One of them throws, the weakest on hand. Not set — the script picks one itself\\\".\"]},{\"version\":\"1.41-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Проходных можно не указывать: скрипт берёт героев с рук и каждые 5 заходов, где не хватило сил, добавляет в бой ещё одного, до пяти.\",\"Кнопка в меню помощника теперь «ArchRank» с картинкой; имена героев в журнале без номеров; Escape в окне сборок — «Назад».\"],\"en\":[\"Carry heroes are now optional: the script uses heroes at hand and adds one more to battle every 5 runs where the team was too weak, up to five.\",\"The helper menu button is now \\\"ArchRank\\\" with a picture; hero names in the run log have no numbers; Escape in ready-made builds goes Back.\"]},{\"version\":\"1.40-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Внутренняя ошибка сервера игры (E_Internal) больше не останавливает прогон: запрос повторяется или заход начинается заново.\",\"Переводчик Chrome больше не портит номера глав; исправлены пустые портреты в окне выбора героев.\"],\"en\":[\"The game server's internal error (E_Internal) no longer stops the script: the request is retried or the run restarts.\",\"Chrome's translator no longer mangles chapter numbers; fixed empty portraits in the hero selection window.\"]},{\"version\":\"1.39-beta\",\"date\":\"2026-11-19\",\"ru\":[\"Не все проходные обязательны: в бой идут те, кого удалось взять, недостающих скрипт докупает по ходу главы.\",\"Новые галки: «Покупать проходных за любую цену» (без неё — только со скидкой) и «Не проигрывать точку».\"],\"en\":[\"Not all carry heroes are required: the script attacks with those it got and buys the missing ones later in the chapter.\",\"New options: \\\"Buy carry heroes at any price\\\" (otherwise only at a discount) and \\\"Do not throw on purpose\\\".\"]},{\"version\":\"1.38-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Готовые сборки могут задавать «старт»: на точке 1 скрипт докупает героев со скидкой, чтобы в бой шли до пяти.\",\"По ходу главы докупаются герои основной пачки со скидкой, самый слабый лишний герой продаётся.\"],\"en\":[\"Ready-made builds can set a \\\"start\\\": at point 1 the script buys discounted heroes so that up to five go into battle.\",\"During the chapter, discounted main-team heroes are bought and the weakest extra hero is sold.\"]},{\"version\":\"1.37-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Русские тексты сверены с игрой: «случайные фрагменты», «Оранжевый, 100», «Обновление эмблем», «фрагменты героев», «лоты».\"],\"en\":[\"Russian texts now use the game's own terms (random fragments, rank names, emblem refresh, lots).\"]},{\"version\":\"1.36-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Галка «Оставлять лишние монеты» появилась и в ручной настройке, своя у каждой главы, по умолчанию включена.\",\"Если её снять, лишние монеты после сбора пака тратятся на обновления лавки до заданного минимума.\"],\"en\":[\"The \\\"Keep extra coins\\\" option is now in manual setup too, separate for each chapter and on by default.\",\"With it off, extra coins after the team is complete are spent on stall refreshes down to the set minimum.\"]},{\"version\":\"1.35-beta\",\"date\":\"2026-11-18\",\"ru\":[\"В шапке журнала видна цель по монетам (например, «→ 860–863»), если монеты заданы в настройке или в сборке.\"],\"en\":[\"The run log header shows the coin target (e.g. \\\"→ 860–863\\\") when coins are set in the setup or in the build.\"]},{\"version\":\"1.34-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Иконки эмблем в окне готовых сборок и в окне настройки больше не наезжают друг на друга.\"],\"en\":[\"Emblem icons in the ready-made builds and setup windows no longer overlap.\"]},{\"version\":\"1.33-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Журнал: проходные всегда в своей группе колонки прогресса и не тускнеют от закрепов.\",\"Окно сборок: столбец «Глава» (I–VI или «любая»), усиление 0 показывается как «0».\"],\"en\":[\"Run log: carry heroes always stay in their own group in the progress column and no longer dim because of pins.\",\"Ready-made builds window: a \\\"Chapter\\\" column (I–VI or \\\"any\\\"); buff 0 is shown as \\\"0\\\".\"]},{\"version\":\"1.32-beta\",\"date\":\"2026-11-18\",\"ru\":[\"В начале главы под капитал ненужные фрагменты стартовых героев продаются сразу, до первой покупки на точке 1.\"],\"en\":[\"At the start of a chapter played for capital, unneeded fragments of starting heroes are sold before the first purchase at point 1.\"]},{\"version\":\"1.31-beta\",\"date\":\"2026-11-18\",\"ru\":[\"Окно настройки шире, каждая глава в одну строку с множителем урона по Архидемону.\",\"Главы, закрытые по Амулету, неактивны и показывают уровень Амулета красным (например, «Амулет 1/5»).\"],\"en\":[\"The setup window is wider; each chapter fits on one line with its Archdemon damage multiplier.\",\"Chapters locked by Amulet are greyed out and show the Amulet level in red (e.g. \\\"Amulet 1/5\\\").\"]},{\"version\":\"1.30-beta\",\"date\":\"2026-11-16\",\"ru\":[\"Подбор победы на точке: выключен режим, не давший ни одной победы; все расчёты идут на способ, который выигрывает.\"],\"en\":[\"Win search at a point: the mode that gave no wins is turned off; all attempts now go to the method that does win.\"]},{\"version\":\"1.29-beta\",\"date\":\"2026-11-16\",\"ru\":[\"Подбор победы на точке сначала пробует способ «Улучшить» помощника: короткие бои Приключения больше не проигрываются заход за заходом.\"],\"en\":[\"Win search at a point first tries the helper's \\\"Improve\\\" method: short Adventure battles are no longer lost run after run.\"]},{\"version\":\"1.28-beta\",\"date\":\"2026-11-14\",\"ru\":[\"Если нужной эмблемы нет, скрипт использует бесплатные перебросы эмблем главы, а не сбрасывает главу.\"],\"en\":[\"If the needed emblem is not offered, the script uses the chapter's free emblem rerolls instead of resetting the chapter.\"]},{\"version\":\"1.27-beta\",\"date\":\"2026-11-14\",\"ru\":[\"Эмблема возвышения: скрипт возвышает полностью собранных героев перед Архидемоном (30 монет, +20% ко всем характеристикам).\",\"В окне настройки — блок «Кого возвысить», в стратегии готовой сборки — список героев для возвышения.\"],\"en\":[\"Emblem of Ascension: the script ascends fully collected heroes before the Archdemon (30 coins, +20% to all stats).\",\"The setup window has a \\\"Who to ascend\\\" block; ready-made build strategies can list heroes to ascend.\"]},{\"version\":\"1.26-beta\",\"date\":\"2026-11-11\",\"ru\":[\"Готовые сборки привязаны к событию: окно показывает сборки идущего события и сборки без события.\",\"Сборка под капитал без стратегии для главы и усиления больше не запускается — «Поехали» объясняет почему.\"],\"en\":[\"Ready-made builds are tied to an event: the window shows builds for the current event and builds with no event.\",\"A capital build with no strategy for the chapter and buff no longer starts; \\\"Let's go\\\" explains why.\"]},{\"version\":\"1.25-beta\",\"date\":\"2026-11-06\",\"ru\":[\"Готовые сборки по главам: окно показывает сборки выбранной главы и сборки без главы.\",\"Стратегия сборки может задавать случайные фрагменты на точке 1, запас обновлений лавки и обновления ради героя для проигрыша.\"],\"en\":[\"Ready-made builds by chapter: the window shows builds for the selected chapter and builds with no chapter.\",\"A build strategy can set random fragments at point 1, a stall refresh reserve and refreshes to find the throwing hero.\"]},{\"version\":\"1.24-beta\",\"date\":\"2026-11-06\",\"ru\":[\"Настройки окна сохраняются отдельно для каждой главы и только в рамках события; новое событие начинается с пустых.\",\"Окно открывается на главе, выбранной в этом событии раньше; любое изменение сохраняется сразу.\"],\"en\":[\"Setup window settings are saved per chapter and per event; a new event starts with empty settings.\",\"The window opens on the chapter chosen earlier in this event; every change is saved immediately.\"]},{\"version\":\"1.23-beta\",\"date\":\"2026-11-06\",\"ru\":[\"Поддержка Приключений, где Архидемон снова в конце каждой главы: 8 точек, 8-я — главный босс, затем Архидемон.\",\"В окне у глав — множитель урона по Архидемону; проигрывать можно на любой обычной точке главы.\"],\"en\":[\"Support for Adventures with the Archdemon at the end of every chapter again: 8 points, the 8th is the main boss, then the Archdemon.\",\"The window shows each chapter's Archdemon damage multiplier; you can throw at any regular point of the chapter.\"]},{\"version\":\"1.22-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Полоса прокрутки в окне настройки и окне выбора героев и поле поиска героев — как в игре.\"],\"en\":[\"The scrollbar in the setup and hero selection windows and the hero search field now look like the game's.\"]},{\"version\":\"1.21-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Скрытый режим разработки для просмотра окна настройки без идущего события; для игрока без изменений.\"],\"en\":[\"Hidden developer mode to view the setup window without a running event; nothing changes for players.\"]},{\"version\":\"1.20-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Окно настройки ArchRank — в рамке игры, с кнопками «Начать» и «Отмена» и номером версии в шапке.\",\"Окна помощника больше не закрывают окно настройки; крестик и Escape работают как «Отмена».\"],\"en\":[\"The ArchRank setup window now uses the game's frame, with Start and Cancel buttons and the version number in the header.\",\"Helper windows no longer close the setup window; the close button and Escape act as Cancel.\"]},{\"version\":\"1.19-beta\",\"date\":\"2026-11-03\",\"ru\":[\"Окно перед Архидемоном в английской игре теперь полностью по-английски.\",\"Подбор сборки эмуляцией боёв (ArchRank auto) вынесен в отдельный скрипт; пока не выпущен.\"],\"en\":[\"The window before the Archdemon is now fully in English in the English game.\",\"Build search by battle simulation (ArchRank auto) moved to a separate script; not released yet.\"]},{\"version\":\"1.18-beta\",\"date\":\"2026-11-02\",\"ru\":[\"Готовые сборки несут стратегию прогона: проходные, кем и на какой точке проигрывать — для своего диапазона усиления.\",\"Бой рассчитывается самим скриптом на движке игры; подбор победы на точке переписан.\"],\"en\":[\"Ready-made builds carry a run strategy: carry heroes, who throws and at which point, for their buff range.\",\"Battles are calculated by the script itself on the game engine; the win search at a point was rewritten.\"]},{\"version\":\"1.17-beta\",\"date\":\"2026-11-01\",\"ru\":[\"Без заданного минимума монет финальная закупка продаёт все лишние части героев; монеты в шапке журнала меняются сразу после покупки.\",\"У закрепа в журнале — цена и причина снятия; новая версия проверяется раз в час, готовые сборки обновляются каждые 15 минут.\"],\"en\":[\"Without a set coin minimum, the final purchase sells all surplus hero parts; coins in the run log header update right after each purchase.\",\"Pin lines show the price and why a pin was removed; update check once an hour, ready-made builds refresh every 15 minutes.\"]},{\"version\":\"1.16-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Новая версия замечается за 5 минут, а «Обновить» появляется, когда обновление уже можно установить с Greasy Fork.\"],\"en\":[\"A new version is noticed within 5 minutes, and Update appears only once the update can be installed from Greasy Fork.\"]},{\"version\":\"1.15-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Если в конце финальной закупки монет чуть меньше минимума, лишние части героев продаются по одной, пока не хватит; иначе не продаётся ничего.\"],\"en\":[\"If coins are just below the minimum at the end of the final purchase, surplus hero parts are sold one by one to reach it; otherwise none are sold.\"]},{\"version\":\"1.14-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Бой на точке отправляется так же, как с «Исправить» помощника; «Стоп» сразу прерывает подбор победы и поиск проигрыша.\",\"Прогон не начинает бой с главным боссом или без пропуска и встаёт с окном сбоя.\"],\"en\":[\"Point battles are sent the same way as with the helper's Fix; Stop now interrupts the win search and the loss search at once.\",\"The script will not start a main boss battle or a battle without skip; it stops with an error window instead.\"]},{\"version\":\"1.13-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Подбор победы на точке ищет по всей длине боя, а не только до 25-й секунды: меньше проигранных точек и лишних заходов.\"],\"en\":[\"The win search on a point now covers the whole battle, not just the first 25 seconds: fewer lost points and repeated runs.\"]},{\"version\":\"1.12-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Улучшенная победа на точке и найденный проигрыш отправляются через 1–2 с; раньше победа ждала длину боя, 40–60 с.\"],\"en\":[\"An improved win on a point and a found throw loss are sent after 1–2 s; before, the win waited 40–60 s for the battle length.\"]},{\"version\":\"1.11-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Таблица готовых сборок без пустот: колонки по ширине содержимого, ники авторов помещаются, длинный переносится, а не обрезается.\"],\"en\":[\"The ready-made builds table has no empty gaps: columns fit their content, author names fit, long ones wrap instead of being cut.\"]},{\"version\":\"1.10-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Ссылки в окне готовых сборок ведут на страницы текущего события.\",\"Сборка без Эмблемы капитала первой идёт без проходных и без проигрыша точки.\"],\"en\":[\"Links in the ready-made builds window lead to the current event's pages.\",\"A build whose first emblem is not Emblem of Capital runs without carry heroes and without a throw.\"]},{\"version\":\"1.09-beta\",\"date\":\"2026-10-31\",\"ru\":[\"О новой версии дополнение узнаёт за полчаса, а окно настройки показывает «Обновить», не закрываясь.\",\"Колонка прогресса в журнале больше не прокручивается вбок, булавка закрепа — внутри иконки.\"],\"en\":[\"A new version is noticed within half an hour, and the setup window shows Update without being reopened.\",\"The progress column in the run log no longer scrolls sideways; the pin icon stays inside the tile.\"]},{\"version\":\"1.08-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Окно «Остановлено» и другие итоговые окна помощника больше не прячутся под журналом.\",\"В колонке прогресса — группа лишних питомцев на продажу; журнал уже, монеты в шапке крупнее и зелёные.\"],\"en\":[\"The Stopped window and other result windows of the helper no longer hide under the run log.\",\"The progress column shows a group of extra pets to sell; the run log is narrower, header coins are larger and green.\"]},{\"version\":\"1.07-beta\",\"date\":\"2026-10-31\",\"ru\":[\"В окне выбора героев — поиск по части имени на языке игры.\",\"Кнопка «Обновить» теперь выглядит как зелёная кнопка помощника.\"],\"en\":[\"The hero picker has a search field: type part of a name in the game's language.\",\"The Update button now looks like the helper's green button.\"]},{\"version\":\"1.06-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Окно настройки по умолчанию без проходных и героя для проигрыша, точка проигрыша — 5; сохранённый выбор не меняется.\",\"Готовые сборки подбирают проходных и героя для проигрыша по усилению игрока; подсказка на «Поехали» их называет.\"],\"en\":[\"The setup window defaults to no carry heroes and no throwing hero, throw point 5; saved choices are kept.\",\"Ready-made builds pick carry heroes and the throwing hero by your buff; the Let's go tooltip names them.\"]},{\"version\":\"1.05-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Подменю убрано: пункт «Приключение (Arch)» в «Разном» сразу открывает окно настройки.\",\"Номер версии и кнопка «Обновить» — в левом верхнем углу окна настройки; после прогона ничего само не открывается.\"],\"en\":[\"No submenu: the Adventure (Arch) item in the helper's Others menu opens the setup window directly.\",\"The version number and the Update button are in the top left of the setup window; nothing opens by itself after a run.\"]},{\"version\":\"1.04-beta\",\"date\":\"2026-10-31\",\"ru\":[\"При загрузке игры дополнение проверяет новую версию; если она вышла — меню показывает её номер и кнопку «Обновить».\"],\"en\":[\"On game load the add-on checks for a new version; if there is one, the menu shows its number and an Update button.\"]},{\"version\":\"1.03-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Колонка прогресса в журнале — по пять иконок в ряд, состав из пяти героев помещается одним рядом.\"],\"en\":[\"The progress column in the run log shows five icons per row, so a five-hero team fits in one row.\"]},{\"version\":\"1.02-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Журнал пишет действия в лавке — закреп, снятие закрепа, покупку и продажу — с иконками героев и питомцев; у покупки и продажи — цена.\"],\"en\":[\"The run log shows stall actions (pin, unpin, buy, sell) with hero and pet icons; buys and sells show the price.\"]},{\"version\":\"1.01-beta\",\"date\":\"2026-10-31\",\"ru\":[\"В журнале слева — колонка прогресса: иконки героев и питомцев сборки, под каждой «есть/нужно», закреплённые — с булавкой.\",\"Исправлен журнал: свёрнутая строка не переносится, после разворачивания видны последние строки, бой на точке виден свёрнутым.\"],\"en\":[\"The run log has a progress column on the left: build heroes and pets with have/need under each icon; pinned ones show a pin.\",\"Run log fixes: the collapsed line no longer wraps, expanding shows the latest lines, point battles are visible when collapsed.\"]},{\"version\":\"1.00-beta\",\"date\":\"2026-10-31\",\"ru\":[\"Журнал можно таскать за шапку и сворачивать до двух строк; место и свёрнутость запоминаются.\",\"Новая строка «Точка N взята» после подтверждённой победы; номера версий теперь с 1.00 и пометкой beta.\"],\"en\":[\"The run log can be dragged by its header and collapsed to two lines; its position and state are remembered.\",\"New run log line \\\"Point N taken\\\" after a confirmed win; versions are now numbered from 1.00 with a beta tag.\"]},{\"version\":\"0.99-alpha\",\"date\":\"2026-10-27\",\"ru\":[\"Окна сбоя показывают версию дополнения и свёрнутое «Подробнее» с текстом ошибки, который можно скопировать.\",\"Журнал пишет, найдена ли улучшенная победа и когда она уйдёт; после каждого боя на точке — строка в консоли.\"],\"en\":[\"Error windows show the add-on version and a collapsible Details section with the error text you can copy.\",\"The run log says whether an improved win was found and when it will be sent; each point battle adds a console line.\"]},{\"version\":\"0.98-alpha\",\"date\":\"2026-10-26\",\"ru\":[\"С Эмблемой капитала окно настройки не даёт выбрать проходных, которых не взять к точке 1, и говорит, кого дают на старте.\",\"Если проходного 60 заходов подряд нет ни на руках, ни в лавке на точке 1, прогон встаёт, а не сбрасывает главу без конца.\"],\"en\":[\"With Emblem of Capital, the setup window rejects carry heroes that cannot be obtained by point 1 and lists the starting heroes.\",\"If a carry hero is neither owned nor in the stall at point 1 for 60 runs in a row, the script stops instead of resetting the chapter.\"]},{\"version\":\"0.97-alpha\",\"date\":\"2026-10-26\",\"ru\":[\"Дополнение снова работает: в игре талисманы стали эмблемами, окно настройки больше не срывается.\",\"Эмблемы, которые в игре не выпадают, в окне настройки не показываются; в текстах — «эмблема» и «Эмблема капитала».\"],\"en\":[\"The add-on works again: the game renamed talismans to emblems, and the setup window no longer fails to open.\",\"Emblems the game never offers are hidden in the setup window; texts now say emblem and Emblem of Capital.\"]},{\"version\":\"0.96-alpha\",\"date\":\"2026-10-19\",\"ru\":[\"В Приключении без Бездны пункт меню сообщает, что дополнение работает только с Бездной, и ничего не грузит заранее.\"],\"en\":[\"In an Adventure without the Abyss, the menu item says the add-on only works with the Abyss and preloads nothing.\"]},{\"version\":\"0.95-alpha\",\"date\":\"2026-10-19\",\"ru\":[\"Пока готовых сборок нет, окно показывает, когда они появятся, и ссылки на группы Telegram, каналы YouTube и сайты.\",\"Пустой список сборок не хранится: новые сборки видны сразу при следующем открытии окна.\"],\"en\":[\"While there are no ready-made builds, the window says when they will appear and links Telegram groups, YouTube channels and sites.\",\"An empty builds list is not cached: new builds show up the next time the window is opened.\"]},{\"version\":\"0.94-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Внутренние изменения, для игрока без изменений.\"],\"en\":[\"Internal changes, nothing changes for players.\"]},{\"version\":\"0.93-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. У окна выбора героев отдельным файлом — лицензия MIT и примеры в описании.\"],\"en\":[\"Nothing changes for players. The standalone hero picker file gets an MIT license and usage examples.\"]},{\"version\":\"0.92-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. Окно выбора отдельным файлом умеет открываться с героями и питомцами события и рангами 80/100/130.\"],\"en\":[\"Nothing changes for players. The standalone picker file can open with the event's heroes, pets and ranks 80/100/130.\"]},{\"version\":\"0.91-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. Окно выбора героев и питомцев собрано и отдельным файлом, чтобы его мог взять помощник.\"],\"en\":[\"Nothing changes for players. The hero and pet picker is also built as a standalone file the helper can use.\"]},{\"version\":\"0.90-alpha\",\"date\":\"2026-10-06\",\"ru\":[\"Для игроков без изменений. Проверена работа с новой сборкой игры и помощником 2.463.\"],\"en\":[\"Nothing changes for players. Checked against the new game build and helper 2.463.\"]},{\"version\":\"0.89-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Внутренние описания запросов к серверу дополнены, для игрока без изменений.\"],\"en\":[\"Internal descriptions of server requests extended, nothing changes for players.\"]},{\"version\":\"0.88-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Внутреннее описание запросов игры к серверу, для игрока без изменений.\"],\"en\":[\"Internal description of the game's server requests, nothing changes for players.\"]},{\"version\":\"0.87-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Внутреннее описание данных игры, для игрока без изменений.\"],\"en\":[\"Internal description of the game data, nothing changes for players.\"]},{\"version\":\"0.86-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Окно настройки готовится заранее в фоне: первое открытие — около 0,2 с вместо 0,5–1,1 с, игра не замирает.\"],\"en\":[\"The setup window is prepared in the background: the first open takes about 0.2 s instead of 0.5–1.1 s, the game does not stall.\"]},{\"version\":\"0.85-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Первое за сессию открытие окна больше не подвешивает игру на 0,4 с.\"],\"en\":[\"The first window opened in a session no longer freezes the game for 0.4 s.\"]},{\"version\":\"0.84-alpha\",\"date\":\"2026-10-04\",\"ru\":[\"Окно настройки больше не меняет ширину при выборе талисмана.\"],\"en\":[\"The setup window no longer changes width when you pick a talisman.\"]},{\"version\":\"0.83-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Повторное «Изменить» открывает окно выбора сразу: около 18 мс вместо 140.\"],\"en\":[\"Pressing Edit again opens the picker at once: about 18 ms instead of 140.\"]},{\"version\":\"0.82-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Окна открываются быстрее: надписи рисуются разом, окно выбора — около 0,14 с вместо 0,2 с.\"],\"en\":[\"Windows open faster: texts are drawn in one pass, the picker opens in about 0.14 s instead of 0.2 s.\"]},{\"version\":\"0.81-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Прокрутка списка героев в окне выбора плавная, вкладки переключаются сразу.\",\"Список героев помнит прокрутку после перехода на вкладку питомцев.\"],\"en\":[\"Scrolling the hero list in the picker is smooth, tabs switch instantly.\",\"The hero list keeps its scroll position after visiting the pets tab.\"]},{\"version\":\"0.80-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Во время события окна загружают нужное заранее: первое открытие окна выбора — около 0,75 с вместо 2,2–2,6 с.\"],\"en\":[\"During an event, windows preload what they need: the first picker open takes about 0.75 s instead of 2.2–2.6 s.\"]},{\"version\":\"0.79-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Окно выбора отвечает на щелчок сразу: щелчок по герою — около 30 мс вместо 350.\"],\"en\":[\"The picker reacts to clicks at once: selecting a hero takes about 30 ms instead of 350.\"]},{\"version\":\"0.78-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Портреты в окнах легче, первое открытие окна выбора — около 2,7 с вместо 3,9 с.\"],\"en\":[\"Lighter portraits in windows; the first picker open takes about 2.7 s instead of 3.9 s.\"]},{\"version\":\"0.77-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Внутренняя перестройка окна выбора, для игрока без изменений.\"],\"en\":[\"Internal rework of the picker, nothing changes for players.\"]},{\"version\":\"0.76-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Исправлено: двойной щелчок по «Изменить» при первом открытии открывал два окна выбора, и состав мог сохраниться старым.\"],\"en\":[\"Fixed: double-clicking Edit on the first open opened two pickers, and the team could be saved with the old picks.\"]},{\"version\":\"0.75-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Внутренние изменения окон, для игрока без изменений.\"],\"en\":[\"Internal changes to windows, nothing changes for players.\"]},{\"version\":\"0.74-alpha\",\"date\":\"2026-10-03\",\"ru\":[\"Окно выбора состава выглядит как окно игры «Собери команду»: шрифт, кнопки, пустые места, фон и звёзды как в игре.\",\"Пустые места в окне настройки — тоже как в игре.\"],\"en\":[\"The team picker now looks like the game's own team window: game font, buttons, empty slots, background and stars.\",\"Empty slots in the setup window also match the game.\"]},{\"version\":\"0.73-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Почти одинаковые оттенки в окнах и журнале сведены в один, на вид всё как прежде.\"],\"en\":[\"Nearly identical shades in windows and the run log are unified; everything looks the same.\"]},{\"version\":\"0.72-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Со старым помощником дополнение не запускается, но пишет «HeroWarsHelper устарел, обновите его». Раньше молча не вставало.\"],\"en\":[\"With an outdated helper the add-on does not start but shows \\\"HeroWarsHelper is outdated, please update it\\\"; before, it failed silently.\"]},{\"version\":\"0.71-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Строка «Тратим лишние монеты» в журнале по окончании траты показывает итог: монеты и бонус, как в окне «Готово».\"],\"en\":[\"The \\\"Spending extra coins\\\" run log line shows the result when spending ends: coins and bonus, as in the Done window.\"]},{\"version\":\"0.70-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Герой для проигрыша: сначала основная роль «Поддержка», потом она же среди дополнительных, затем так же «Танк», потом любой.\",\"Внутри каждой ступени — у кого меньше фрагментов.\"],\"en\":[\"Throwing hero: main Support role first, then Support as a secondary role, then the same for Tank, then anyone.\",\"Within each step, the hero with the fewest fragments goes first.\"]},{\"version\":\"0.69-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Убран неиспользуемый код. «Старт» больше не требует от помощника таймера обратного отсчёта: у журнала свой отсчёт.\"],\"en\":[\"Unused code removed. Start no longer needs the helper's countdown timer: the run log has its own countdown.\"]},{\"version\":\"0.68-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"В окне настройки до пяти героев для проигрыша; точку проигрывает один — самый слабый из тех, что на руках (поддержка, затем танк).\",\"Хватает одного героя из списка: остальных не докупаем и не закрепляем.\"],\"en\":[\"Setup window: up to five throwing heroes; one hero throws the point, the weakest one on hand (support first, then tank).\",\"One hero from the list is enough: the others are not bought or pinned.\"]},{\"version\":\"0.67-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Строка закупки в журнале показывает итог — монеты и чего не хватает после последней покупки, а не числа с начала закупки.\"],\"en\":[\"The purchase line in the run log now shows the result: coins and what is missing after the last purchase, not the numbers from the start.\"]},{\"version\":\"0.66-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Только тесты, для игрока без изменений.\"],\"en\":[\"Tests only, nothing changes for players.\"]},{\"version\":\"0.65-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Сбой кнопок «Изменить» в окне настройки, «Обновить» в окне сборок и возврата в меню теперь пишется в консоль.\"],\"en\":[\"Failures of the Edit button in the setup window, Refresh in the ready-made builds window and the return to the menu are now logged to the console.\"]},{\"version\":\"0.64-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Форматирование кода, для игрока без изменений.\"],\"en\":[\"Code formatting, nothing changes for players.\"]},{\"version\":\"0.63-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Если окно настройки закрыло другое окно помощника (например, «Ошибка»), это считается «Отменой»: идущий прогон больше не встаёт молча.\",\"Исправлены зависания прежнего прогона при двух окнах настройки подряд и при сбое нового «Старт».\"],\"en\":[\"If another helper window (e.g. Error) closes the setup window, it counts as Cancel: the auto-run in progress no longer stalls silently.\",\"Fixed the previous auto-run hanging with two setup windows in a row or when a new Start fails.\"]},{\"version\":\"0.62-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Только тесты, для игрока без изменений.\"],\"en\":[\"Tests only, nothing changes for players.\"]},{\"version\":\"0.61-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Только тесты, для игрока без изменений.\"],\"en\":[\"Tests only, nothing changes for players.\"]},{\"version\":\"0.60-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Исправлено: при нескольких запусках подряд прогоны шли одновременно; теперь начинается только последний.\"],\"en\":[\"Fixed: several starts in a row ran auto-runs at the same time; now only the last one starts.\"]},{\"version\":\"0.59-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"На странице один прогон: новый «Старт» останавливает идущий — тот доводит бой и действие в лавке, затем начинается новый.\",\"Раньше два прогона шли рядом, а «Стоп» останавливал только второй.\"],\"en\":[\"One auto-run per page: a new Start stops the running one; it finishes the battle and the stall action, then the new one begins.\",\"Before, two auto-runs ran side by side and Stop only stopped the second one.\"]},{\"version\":\"0.58-alpha\",\"date\":\"2026-10-02\",\"ru\":[\"Внутренние исправления после переделки 0.57, для игрока без изменений.\"],\"en\":[\"Internal fixes after the 0.57 rework, nothing changes for players.\"]},{\"version\":\"0.57-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренняя переделка прогона, для игрока без изменений.\"],\"en\":[\"Internal rework of the auto-run, nothing changes for players.\"]},{\"version\":\"0.56-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренняя переделка кода монет лавки и сборок, для игрока без изменений.\"],\"en\":[\"Internal rework of the stall coins and ready-made builds code, nothing changes for players.\"]},{\"version\":\"0.55-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Данные игры читаются в одном месте, для игрока без изменений.\"],\"en\":[\"Game data is read in one place, nothing changes for players.\"]},{\"version\":\"0.54-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренние изменения, для игрока без изменений.\"],\"en\":[\"Internal changes, nothing changes for players.\"]},{\"version\":\"0.53-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренний стенд проверки поведения, для игрока без изменений.\"],\"en\":[\"Internal behaviour test bench, nothing changes for players.\"]},{\"version\":\"0.52-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Уточнены внутренние описания, для игрока без изменений.\"],\"en\":[\"Internal descriptions refined, nothing changes for players.\"]},{\"version\":\"0.51-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Весь код дополнения переведён на TypeScript, для игрока без изменений.\"],\"en\":[\"All add-on code is now TypeScript, nothing changes for players.\"]},{\"version\":\"0.50-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Перевод на TypeScript продолжен, для игрока без изменений.\"],\"en\":[\"TypeScript migration continued, nothing changes for players.\"]},{\"version\":\"0.49-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Перевод на TypeScript продолжен, для игрока без изменений.\"],\"en\":[\"TypeScript migration continued, nothing changes for players.\"]},{\"version\":\"0.48-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Перевод на TypeScript продолжен, для игрока без изменений.\"],\"en\":[\"TypeScript migration continued, nothing changes for players.\"]},{\"version\":\"0.47-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Глава считается платной по цене входа: выбрать можно только бесплатную, а если глава стала платной, прогон останавливается.\",\"Лавка события находится и там, где у события несколько лавок (например, ещё фестивальная).\"],\"en\":[\"A chapter counts as paid by its entry price: only a free one can be chosen, and if a chapter becomes paid the script stops.\",\"The event stall is now found in events with several stalls (e.g. an extra festival stall).\"]},{\"version\":\"0.46-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Начат перевод кода на TypeScript, для игрока без изменений.\"],\"en\":[\"Started moving the code to TypeScript, nothing changes for players.\"]},{\"version\":\"0.45-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Внутренняя перестройка кода, для игрока без изменений.\"],\"en\":[\"Internal code cleanup, nothing changes for players.\"]},{\"version\":\"0.44-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Код разложен по папкам, для игрока без изменений.\"],\"en\":[\"Code reorganized into folders, nothing changes for players.\"]},{\"version\":\"0.43-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Новая сборка скрипта: один несжатый файл. Для игрока без изменений.\"],\"en\":[\"New build process: a single uncompressed file. Nothing changes for players.\"]},{\"version\":\"0.42-alpha\",\"date\":\"2026-10-01\",\"ru\":[\"Окно готовых сборок: подписи столбцов больше не наезжают друг на друга.\"],\"en\":[\"Ready-made builds window: column headers no longer overlap.\"]},{\"version\":\"0.41-alpha\",\"date\":\"2026-09-30\",\"ru\":[\"Галка «Оставлять лишние монеты» по умолчанию снята: лишнее после финальной лавки тратится до бонуса автора сборки.\",\"Уже сохранённый выбор не меняется.\"],\"en\":[\"“Keep extra coins” is now off by default: extra coins after the final stall are spent up to the build author's bonus.\",\"An already saved choice stays as it was.\"]},{\"version\":\"0.40-alpha\",\"date\":\"2026-09-30\",\"ru\":[\"Готовые сборки других игроков: кнопка в окне настройки, список и запуск прогона по выбранной сборке одной кнопкой.\",\"В прогоне под Талисман капитала можно выбрать точку проигрыша: 5 или 7, по умолчанию 7.\"],\"en\":[\"Ready-made builds from other players: a button in the setup window, a list and one-click start of the chosen build.\",\"In a Talisman of Capital run you can choose which point to throw: 5 or 7, default 7.\"]},{\"version\":\"0.39-alpha\",\"date\":\"2026-09-30\",\"ru\":[\"Прогон без Талисмана капитала меньше тратит на обновления лавки; проигрыш точки — сразу новый заход.\",\"Галка «Остановиться перед Архидемоном» при несобранном составе; пункт в «Разном» не пропадает; за 10 мин до конца события заход не начинается.\"],\"en\":[\"Runs without the Talisman of Capital spend less on stall refreshes; losing a point starts a new run right away.\",\"Option to stop before the Archdemon with an incomplete team; menu item no longer disappears; no new run within 10 min of the event end.\"]},{\"version\":\"0.38-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Синхронизация после прогона больше не показывает окно обновления игры, меню ArchRank снова открывается.\",\"Тонкая полоса прокрутки журнала в цветах игры.\"],\"en\":[\"Sync after the script ends no longer shows the game's update window, and the ArchRank menu opens again.\",\"Thin run log scrollbar in game colors.\"]},{\"version\":\"0.37-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"После остановки или сбоя меню ArchRank больше не открывается поверх кнопки обновления игры; остаются итог и синхронизация.\"],\"en\":[\"After a stop or failure the ArchRank menu no longer opens over the game's update button; the summary and sync remain.\"]},{\"version\":\"0.36-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Найденный проигрыш больше не ждёт весь бой: пауза как у игрока, который пропустил бой.\",\"Строка поиска проигрыша в журнале показывает итог и отсчёт до отправки.\"],\"en\":[\"Throwing a point with a found loss no longer waits for the whole battle: the pause is like a player skipping it.\",\"The loss search line in the run log shows the result and a countdown to sending.\"]},{\"version\":\"0.35-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"При «Старт» проверяется помощник: если чего-то не хватает, прогон не запускается и пишет, чего именно. Нужен HeroWarsHelper 2.459+.\",\"После «Стоп», сбоя и платной главы игра синхронизируется с сервером.\"],\"en\":[\"On Start the script checks the helper: if something is missing, it does not start and lists what. Requires HeroWarsHelper 2.459+.\",\"After Stop, a failure or a paid chapter the game syncs with the server.\"]},{\"version\":\"0.34-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Поиск проигрыша: если автобой героем для проигрыша выигрывает точку, скрипт подбирает момент «авто» с проигрышем.\",\"Проигрывать можно проходным героем, который уже есть, без покупки героя для проигрыша.\"],\"en\":[\"Loss search for throwing: if auto-battle with the throwing hero wins the point, the script finds an auto moment that loses.\",\"A carry hero you already have can throw the point, no need to buy a throwing hero.\"]},{\"version\":\"0.33-alpha\",\"date\":\"2026-09-28\",\"ru\":[\"Закрепы переделаны: пересчитываются по всей лавке и снимаются, когда герой набрал цель; в финальной лавке закрепов нет.\",\"Нужный питомец за полную цену — только последний недостающий; без Талисмана капитала закрепов нет.\"],\"en\":[\"Pins reworked: recalculated over the whole stall and removed once a hero reaches the target; no pins in the final stall.\",\"A needed pet at full price only as the last missing one; no pins in runs without the Talisman of Capital.\"]},{\"version\":\"0.32-alpha\",\"date\":\"2026-09-27\",\"ru\":[\"Учитываются монеты за обмен жизней на последней точке перед Архидемоном: скрипт больше не перестаёт покупать раньше времени.\"],\"en\":[\"Coins from the lives exchange on the last point before the Archdemon are now counted; the script no longer stops buying too early.\"]},{\"version\":\"0.31-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Запросы к игре, их порядок и темп как у клиента игры: паузы, время боя, открытие лавки.\",\"Сервер не принял бой — прогон останавливается; «Стоп» в паузе перед сбросом главы её больше не сбрасывает.\"],\"en\":[\"Requests to the game, their order and pace now match the game client: pauses, battle timing, stall opening.\",\"If the server rejects a battle, the script stops; Stop during the pause before a chapter reset no longer resets it.\"]},{\"version\":\"0.30-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В шапку скрипта добавлена лицензия для публикации на Greasy Fork, код не менялся.\"],\"en\":[\"Added a license line to the script header for Greasy Fork publishing; code unchanged.\"]},{\"version\":\"0.29-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Вместо бонуса талисмана в % — поле «Монета Лавки: минимум»; перед Архидемоном проверяется, что монет не меньше.\",\"Нужные питомцы без скидки покупаются, только когда героям не хватает не больше одного фрагмента.\"],\"en\":[\"The talisman bonus % field is replaced by “Stall coins: minimum”; before the Archdemon the script checks coins are not below it.\",\"Needed pets without a discount are bought only when heroes lack at most one fragment.\"]},{\"version\":\"0.28-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Прогон под Талисман капитала закрепляет и скупает питомцев со скидкой, потом продаёт лишних.\",\"Номер версии в окне настройки.\"],\"en\":[\"Talisman of Capital runs pin and buy discounted pets, then sell the extra ones.\",\"Version number in the setup window.\"]},{\"version\":\"0.27-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Порядок героев в ряду как в игре; у проходных героев выбирается ранг.\",\"На точке 1 нужен только фиолетовый ранг, до выбранного проходные докупаются по ходу.\"],\"en\":[\"Hero order in rows matches the game; carry heroes now have a rank.\",\"Point 1 needs only purple rank; carry heroes are topped up to the chosen rank along the way.\"]},{\"version\":\"0.26-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Проигрываем последнюю точку перед Архидемоном, а не шестую; герой для проигрыша один и может быть не из проходных.\",\"Новое поле: число обновлений лавки на последней точке, чтобы найти героя для проигрыша.\"],\"en\":[\"The last point before the Archdemon is thrown instead of the sixth; one throwing hero, may be outside the carry heroes.\",\"New field: number of stall refreshes on the last point to find the throwing hero.\"]},{\"version\":\"0.25-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В окне настройки у проходных героев и героя для проигрыша мест столько, сколько выбрано героев.\"],\"en\":[\"The setup window shows as many slots for carry and throwing heroes as are chosen.\"]},{\"version\":\"0.24-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Проходные герои и герой для проигрыша выбираются в окне выбора героев, а не вводом номеров.\",\"Поле «Дополнительный проходной» убрано.\"],\"en\":[\"Carry heroes and the throwing hero are picked in a hero selection window instead of typing numbers.\",\"The “Extra carry hero” field is removed.\"]},{\"version\":\"0.23-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Иконки талисманов из игры, выбранные видны в блоке цели; целевой состав — от одного до пяти героев, питомец не обязателен.\",\"Фон окна выбора неподвижный, экран больше не тормозит.\"],\"en\":[\"Talisman icons from the game, chosen ones shown in the target block; the target team is 1 to 5 heroes, pet optional.\",\"The selection window background is static, so the screen no longer lags.\"]},{\"version\":\"0.22-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Рамки героев и питомцев как в окне «Собери команду» события, под портретом анимированная звезда.\"],\"en\":[\"Hero and pet frames match the event's team-building window, with an animated star under the portrait.\"]},{\"version\":\"0.21-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Окно выбора состава ближе к игровому: текст, вкладки, размытый фон; кнопка «Изменить» выглядит как «Начать».\",\"Основного питомца можно снять щелчком по нему в нижнем ряду или повторным щелчком в сетке.\"],\"en\":[\"The team selection window looks closer to the game: text, tabs and blurred background; the Edit button looks like Start.\",\"The main pet is removed by clicking it in the bottom row or clicking it again in the grid.\"]},{\"version\":\"0.20-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Окно выбора состава собрано из элементов интерфейса самой игры: рамки, вкладки, плашки рангов, кнопки.\",\"Окно покровителя и блок цели в окне настройки тоже в игровом виде.\"],\"en\":[\"The team selection window is built from the game's own interface: frames, tabs, rank badges, buttons.\",\"The patron window and the target block in the setup window also look like the game.\"]},{\"version\":\"0.19-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Кнопка «Изменить» открывает окно выбора целевого состава: герои с рангом 80/100/130, основной питомец, покровители.\",\"«Сохранить» записывает состав и включает «Начать»; «Отмена» и крестик больше не оставляют под окном подменю.\"],\"en\":[\"The Edit button opens the target team window: heroes with rank 80/100/130, the main pet and patrons.\",\"Save stores the team and enables Start; Cancel and the close button no longer leave the submenu open behind.\"]},{\"version\":\"0.18-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В подменю вместо «Id питомцев» неактивный пункт «ArchRank(auto)», он появится позже; окно «Id питомцев» убрано.\"],\"en\":[\"In the submenu, “Pet IDs” is replaced by an inactive “ArchRank(auto)” item, coming later; the Pet IDs window is removed.\"]},{\"version\":\"0.17-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Убрана подсказка под вторым талисманом: уже выбранный талисман и так серый.\"],\"en\":[\"Removed the hint under the second talisman: an already chosen talisman is greyed out anyway.\"]},{\"version\":\"0.16-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Кнопка «Дальше» в окне настройки стала «Начать».\",\"Без целевого состава «Начать» неактивна, под блоком цели подсказка.\"],\"en\":[\"The Next button in the setup window is now Start.\",\"Start stays inactive until a target team is chosen, with a hint under the target block.\"]},{\"version\":\"0.15-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Иконки питомцев, которых нет в кеше игры, подгружаются из файлов игры.\",\"Рамки в блоке цели чуть толще.\"],\"en\":[\"Pet icons missing from the game cache are loaded from the game's files.\",\"Frames in the target block are slightly thicker.\"]},{\"version\":\"0.14-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Промежуточная версия, в игру не ставилась.\",\"Блок «Цель — собрать этот состав» показывает сохранённый состав; строка ввода состава убрана из окна настройки.\"],\"en\":[\"Intermediate version, not meant for installing.\",\"The “Goal — build this team” block shows the saved team; the team input line is removed from the setup window.\"]},{\"version\":\"0.13-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"В блоке основного состава слот без картинки остаётся пустым, без буквы имени.\"],\"en\":[\"In the main team block, a slot without a picture stays empty instead of showing a name letter.\"]},{\"version\":\"0.12-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Лишние герои из купленных лотов продаются сразу при любом талисмане, а не только при богатстве.\",\"В окне настройки появился блок «Основной состав», пока только вид: состав по-прежнему задаётся строкой.\"],\"en\":[\"Extra heroes from bought lots are sold right away with any talisman, not only with wealth.\",\"The setup window gets a “Main team” block, appearance only for now: the team is still set by the input line.\"]},{\"version\":\"0.11-alpha\",\"date\":\"2026-09-26\",\"ru\":[\"Журнал захода сдвинут левее, чтобы не закрывать крестики окон игры.\"],\"en\":[\"The run log is moved left so it no longer covers the close buttons of game windows.\"]},{\"version\":\"0.10-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Вместо мигающей строки прогресса — журнал захода справа: шаги по строкам, причина провала, таймер перезапуска, кнопка «Стоп».\"],\"en\":[\"A run log replaces the blinking progress line: steps line by line on the right, failure reason, restart timer, Stop button.\"]},{\"version\":\"0.09-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Пункт в «Разном» называется «Приключение (Arch)», по имени события в игре.\"],\"en\":[\"The item in Others is now called “Adventure (Arch)”, after the event name in the game.\"]},{\"version\":\"0.08-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Проигрыш шестой точки уходит обычным автобоем: настройка помощника «Исправить» больше не превращает его в победу.\"],\"en\":[\"Throwing the sixth point goes as a plain auto-battle: the helper's “Fix it” setting no longer turns it into a win.\"]},{\"version\":\"0.07-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Обновление лавки на первой точке засчитывают только неизвестные карты дешевле 16; купленные по галке дороже — нет.\"],\"en\":[\"On the first point only unknown cards cheaper than 16 count towards the stall refresh; pricier ones bought via the checkbox don't.\"]},{\"version\":\"0.06-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Известная карта покупается, только если дешевле базовой продажи: пара дешевле 16, одиночка дешевле 8; лишнее продаётся сразу.\",\"Неизвестные карты — только дешевле 16; галка «Скупать неизвестные карты по любой цене» снимает ограничение.\"],\"en\":[\"A known card is bought only below its base sell price: a pair under 16, a single under 8; extras are sold at once.\",\"Unknown cards are bought only under 16; the “Buy unknown cards at any price” checkbox lifts this limit.\"]},{\"version\":\"0.05-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Пункт в «Разном» называется «New Hero(Arch)», внутри подменю «ArchRank» и «Id питомцев».\",\"Пауза между заходами случайная, 1–2 секунды вместо 15.\"],\"en\":[\"The item in Others is called “New Hero(Arch)”, with a submenu “ArchRank” and “Pet IDs”.\",\"The pause between runs is now random, 1–2 seconds instead of 15.\"]},{\"version\":\"0.04-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Окно настройки компактнее: питомцы и талисманы в два столбика, ширина ограничена.\",\"Поля стратегии богатства снова скрыты, если на первой точке не богатство.\"],\"en\":[\"The setup window is more compact: pets and talismans in two columns, limited width.\",\"Wealth strategy fields are hidden again when the first point is not wealth.\"]},{\"version\":\"0.03-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"В окне настройки появились иконки питомцев.\",\"Талисман, выбранный в одном блоке, в другом серый; выбор серого переводит соседний блок на «любой».\"],\"en\":[\"Pet icons appear in the setup window.\",\"A talisman chosen in one block is greyed out in the other; picking a greyed one switches the other block to “any”.\"]},{\"version\":\"0.02-alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Исправлен запуск в Tampermonkey: раньше дополнение там молча не запускалось.\"],\"en\":[\"Fixed startup in Tampermonkey: the add-on used to silently fail to start there.\"]},{\"version\":\"0.01alpha\",\"date\":\"2026-09-25\",\"ru\":[\"Первая версия: отдельное дополнение к HeroWarsHelper с кнопкой ArchRank для прогона Архидемона.\",\"Умеет: бесплатная Бездна I, два талисмана перед боями 2 и 8, остановка перед Архидемоном, путь богатства и обычный путь.\"],\"en\":[\"First release: a separate add-on for HeroWarsHelper with an ArchRank button for the Archdemon auto-run.\",\"It handles a free Abyss I, two talismans before battles 2 and 8, a stop before the Archdemon, the wealth path and the normal path.\"]}]");
 	var isLines = (value) => Array.isArray(value) && value.length > 0 && value.every((line) => typeof line === "string" && line.trim() !== "");
 	function isChangeEntry(value) {
 		const entry = value;
@@ -11661,6 +11796,10 @@
 		const saved = savedEventChapter(eventId);
 		const pick = chapters.find((c) => Number(c.id) === saved && available(Number(c.id))) ?? chapters.find((c) => available(Number(c.id))) ?? chapters[0];
 		return Number(pick?.id ?? 0);
+	}
+	function filterAfterEdit(before, buildChapter) {
+		if (before === 0) return 0;
+		return buildChapter !== null && buildChapter > 0 ? buildChapter : before;
 	}
 	function savedChoice(eventId, chapterId) {
 		const settings = loadChapterSettings(eventId, chapterId);
@@ -12586,7 +12725,9 @@
 				const turn = ++switches;
 				applyState(loadChapterSettings(eventId, was.back), () => turn === switches).catch((e) => console.error(e));
 				setEditMode(false);
-				if (reopen) openBuilds(was.filter);
+				if (!reopen) return;
+				const build = loadMyBuilds().find((e) => e.id === was.id);
+				openBuilds(filterAfterEdit(was.filter, build ? decodeBuildRow(build.row)?.chapter ?? null : null));
 			}
 			const formForBuild = () => {
 				const result = validate(true);

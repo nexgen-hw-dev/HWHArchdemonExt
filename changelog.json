@@ -1,5 +1,17 @@
 [
  {
+  "version": "1.53-beta",
+  "date": "2026-11-28",
+  "ru": [
+   "Если сервер игры отклоняет запросы («too many tries», «abnormal speed» и другие отказы), прогон больше не срывается: он встаёт на паузу на 120 секунд с окном — «Продолжить» с таймером или «Остановить». По таймеру прогон сам продолжается с того же места. Если сервер снова отказал в течение 5 минут, следующая пауза на минуту дольше.",
+   "Окно готовых сборок открывается на главе, которую вы выбрали в нём в прошлый раз, а после правки своей сборки — на её главе (или на «Все», если стояло «Все»)."
+  ],
+  "en": [
+   "If the game server rejects requests («too many tries», «abnormal speed» and other refusals), the run no longer fails: it pauses for 120 seconds with a window — «Continue» with a countdown or «Stop». When the countdown ends, the run goes on by itself from the same place. If the server refuses again within 5 minutes, the next pause is a minute longer.",
+   "The ready-made builds window opens on the chapter you picked in it last time, and after editing your own build — on that build's chapter (or on \"All\" if \"All\" was picked)."
+  ]
+ },
+ {
   "version": "1.52-beta",
   "date": "2026-11-28",
   "ru": [
